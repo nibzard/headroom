@@ -1,0 +1,23 @@
+# Design: Responsive text layout and the `room` binary
+
+## Problem
+The user reads headroom from an iPhone through Rex. `rex block call size`
+reported 49 columns by 45 rows; lines were about 110 characters and
+wrapped badly. agy 5h limits also looked active ("resets in 5h") while
+they were unused or blocked.
+
+## Approach
+- Width: --width, then COLUMNS, then ioctl(TIOCGWINSZ) through FFI (no
+  extra crate), then 80.
+- Two layouts: one line per limit at 100+ columns, two lines below.
+  Detail parts carry priorities and drop lowest-first instead of wrapping.
+- active = used_percent > 0. Unused windows show "not started", because
+  agy and Codex return a rolling "now + window" reset time for them.
+- Limits share a group; a used-up limit (>= 99.5%) sets blocked_by on the
+  others in its group.
+- Binary renamed to `room` with [[bin]]; paths and env vars keep
+  "headroom" so the binary name can change without moving user config.
+
+## Key Trade-offs
+- All glyphs are treated as one cell wide; no unicode-width crate.
+- Below about 30 columns some lines may still overflow.

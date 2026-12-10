@@ -50,6 +50,7 @@ This installs the `room` binary.
 ```sh
 room                    # all providers that are set up
 room -p claude,codex    # only some providers
+room -s                 # short view: one line per limit
 room -d                 # add z.ai model and tool usage (last 24 h)
 room --json             # JSON for scripts and agents
 room doctor             # check config and each provider
@@ -72,6 +73,21 @@ Text output fits the terminal width. `room` uses `--width`, then
 `COLUMNS`, then the size of the terminal, then 80 columns. At 100 columns
 or more, each limit takes one line. Below that, each limit takes two lines,
 and less important details drop out first.
+
+When the full view is taller than the terminal, `room` switches to the
+short view, with one line per limit. For example, this happens on a phone
+with the keyboard open. Use `-s` or `--full` to choose a view yourself.
+`--help` also reflows to the terminal width.
+
+```
+AI usage  · 16:57 CET
+Claude Code  PRO
+  Session (5h)        █░░░  75% left  1h 02m
+  Weekly (all models) ██░░  52% left  19h 02m
+Antigravity
+  Gemini (weekly)     ████   0% left  3d 4h
+  Gemini (5h)         ░░░░   blocked  3d 4h
+```
 
 ## Providers
 

@@ -68,15 +68,29 @@ impl Style {
 
 // ------------------------------------------------------------ terminal
 
+fn env_usize(name: &str) -> Option<usize> {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+}
+
 /// The terminal width in columns: `COLUMNS`, then the terminal of stdout,
 /// stderr, or stdin, then 80.
 pub fn terminal_width() -> usize {
-    std::env::var("COLUMNS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|w| *w > 0)
-        .or_else(tty_width)
+    env_usize("COLUMNS")
+        .or_else(|| tty_size().map(|s| s.0))
         .unwrap_or(80)
+}
+
+/// The terminal height in rows when stdout is a terminal: `LINES`, then
+/// the terminal size. None when stdout goes to a pipe or file.
+pub fn terminal_rows() -> Option<usize> {
+    use std::io::IsTerminal;
+    if !std::io::stdout().is_terminal() {
+        return None;
+    }
+    env_usize("LINES").or_else(|| tty_size().map(|s| s.1))
 }
 
 #[cfg(any(
@@ -88,7 +102,8 @@ pub fn terminal_width() -> usize {
     target_os = "openbsd",
     target_os = "netbsd"
 ))]
-fn tty_width() -> Option<usize> {
+/// (columns, rows) of the terminal on stdout, stderr, or stdin.
+fn tty_size() -> Option<(usize, usize)> {
     use std::ffi::{c_int, c_ulong};
     #[repr(C)]
     #[derive(Default)]
@@ -110,7 +125,7 @@ fn tty_width() -> Option<usize> {
         let mut ws = WinSize::default();
         // SAFETY: TIOCGWINSZ writes one `struct winsize` to the pointer.
         let rc = unsafe { ioctl(fd, TIOCGWINSZ, &mut ws as *mut WinSize) };
-        (rc == 0 && ws.cols > 0).then_some(ws.cols as usize)
+        (rc == 0 && ws.cols > 0).then_some((ws.cols as usize, ws.rows as usize))
     })
 }
 
@@ -123,7 +138,7 @@ fn tty_width() -> Option<usize> {
     target_os = "openbsd",
     target_os = "netbsd"
 )))]
-fn tty_width() -> Option<usize> {
+fn tty_size() -> Option<(usize, usize)> {
     None
 }
 
@@ -292,16 +307,27 @@ fn short_time(v: &Value, secs: i64, tz: &TimeZone) -> String {
     local(v, tz, if secs < 86_400 { "%H:%M" } else { "%a %d %b %H:%M" })
 }
 
-fn print_wrapped(text: &str, width: usize, first: &str, rest: &str, style: impl Fn(&str) -> String) {
+fn print_wrapped(
+    o: &mut Vec<String>,
+    text: &str,
+    width: usize,
+    first: &str,
+    rest: &str,
+    style: impl Fn(&str) -> String,
+) {
     for (i, line) in wrap(text, width, "", "").iter().enumerate() {
         let prefix = if i == 0 { first } else { rest };
-        println!("{prefix}{}", style(line));
+        o.push(format!("{prefix}{}", style(line)));
     }
 }
 
 // -------------------------------------------------------------- status
 
-pub fn render_status(st: &Style, d: &Value, tz: &TimeZone) {
+/// The full status view, one line per entry. Two lines per limit below
+/// `WIDE` columns.
+pub fn render_status(st: &Style, d: &Value, tz: &TimeZone) -> Vec<String> {
+    let mut lines = vec![];
+    let o = &mut lines;
     let full = format!(
         "· {} · {}",
         local(&d["now"], tz, "%Y-%m-%d %H:%M %Z"),
@@ -316,7 +342,7 @@ pub fn render_status(st: &Style, d: &Value, tz: &TimeZone) {
     .into_iter()
     .find(|m| 10 + m.chars().count() <= st.width)
     .unwrap_or_default();
-    println!("{}  {}", st.bold("AI usage"), st.dim(&meta));
+    o.push(format!("{}  {}", st.bold("AI usage"), st.dim(&meta)));
 
     // One label column for all providers, so the bars line up.
     let longest = arr(&d["providers"])
@@ -329,55 +355,140 @@ pub fn render_status(st: &Style, d: &Value, tz: &TimeZone) {
 
     for p in arr(&d["providers"]) {
         let name = p["name"].as_str().unwrap_or("?");
-        println!();
+        o.push(String::new());
         match p["status"].as_str() {
             Some("skipped") => {
                 let text = format!("skipped: {}", p["skip_reason"].as_str().unwrap_or(""));
                 let first = format!("{}  ", st.dim(name));
                 let rest = " ".repeat(2);
                 for (i, line) in wrap(&text, st.width - cells(&first), "", "").iter().enumerate() {
-                    println!("{}{}", if i == 0 { &first } else { &rest }, st.dim(line));
+                    o.push(format!("{}{}", if i == 0 { &first } else { &rest }, st.dim(line)));
                 }
             }
             Some("error") => {
                 let e = &p["error"];
-                println!(
+                o.push(format!(
                     "{}  {}",
                     st.bold(name),
                     st.red(&format!("✗ {}", e["code"].as_str().unwrap_or("error")))
-                );
-                print_wrapped(e["message"].as_str().unwrap_or(""), st.width - 2, "  ", "  ", |s| {
+                ));
+                print_wrapped(o, e["message"].as_str().unwrap_or(""), st.width - 2, "  ", "  ", |s| {
                     s.to_string()
                 });
-                let hint = format!("hint: {}", e["hint"].as_str().unwrap_or(""));
-                print_wrapped(&hint, st.width - 2, "  ", "  ", |s| st.dim(s));
+                let first = format!("  {} ", st.dim("hint:"));
+                for line in wrap(e["hint"].as_str().unwrap_or(""), st.width, &first, "        ") {
+                    o.push(line.to_string());
+                }
             }
-            _ => render_provider(st, p, tz, lw),
+            _ => render_provider(o, st, p, tz, lw),
         }
     }
-    println!();
+    o.push(String::new());
+    lines
 }
 
-fn render_provider(st: &Style, p: &Value, tz: &TimeZone, lw: usize) {
+/// The short status view: one line per limit, no blank lines, and no
+/// notes. For short terminals, such as a phone with the keyboard open.
+pub fn render_status_short(st: &Style, d: &Value, tz: &TimeZone) -> Vec<String> {
+    let mut o = vec![format!(
+        "{}  {}",
+        st.bold("AI usage"),
+        st.dim(&format!("· {}", local(&d["now"], tz, "%H:%M %Z")))
+    )];
+    let longest = arr(&d["providers"])
+        .flat_map(|p| arr(&p["limits"]))
+        .map(|l| l["label"].as_str().unwrap_or("").chars().count())
+        .max()
+        .unwrap_or(10);
+    let cap = if st.wide() { 24 } else { (st.width * 2 / 5).max(12) };
+    let lw = longest.min(cap);
+    // "  label bar 100% left  not started": 2 + lw + 1 + (bar + 1) + 9 + 2 + 11.
+    let bar_w = st.width.saturating_sub(lw + 26).min(12);
+    let bar_w = if bar_w >= 3 { bar_w } else { 0 };
+
+    for p in arr(&d["providers"]) {
+        let name = p["name"].as_str().unwrap_or("?");
+        match p["status"].as_str() {
+            Some("skipped") => o.push(st.dim(&format!("{name} · skipped"))),
+            Some("error") => o.push(format!(
+                "{}  {}",
+                st.bold(name),
+                st.red(&format!("✗ {}", p["error"]["code"].as_str().unwrap_or("error")))
+            )),
+            _ => {
+                let plan = p["plan"].as_str().map(|s| s.to_uppercase()).unwrap_or_default();
+                o.push(format!("{}  {}", st.bold(&st.cyan(name)), st.dim(&plan)));
+                let limits: Vec<&Value> = arr(&p["limits"]).collect();
+                for l in &limits {
+                    let used = f(&l["used_percent"]);
+                    let left = f(&l["remaining_percent"]);
+                    let blocker = l["blocked_by"]
+                        .as_str()
+                        .and_then(|k| limits.iter().find(|x| x["kind"].as_str() == Some(k)));
+                    let (amount, when) = match blocker {
+                        Some(b) => (
+                            st.red(&format!("{:>9}", "blocked")),
+                            b["reset_in_seconds"].as_i64().map(fmt_duration).unwrap_or_default(),
+                        ),
+                        None => (
+                            st.level(used, &format!("{left:>3.0}% left")),
+                            if l["active"].as_bool() == Some(false) {
+                                "not started".to_string()
+                            } else {
+                                l["reset_in_seconds"].as_i64().map(fmt_duration).unwrap_or_default()
+                            },
+                        ),
+                    };
+                    let bar = if bar_w > 0 {
+                        format!("{} ", bar(st, used, bar_w))
+                    } else {
+                        String::new()
+                    };
+                    let label = truncate(l["label"].as_str().unwrap_or("?"), lw);
+                    // Drop the bar first, then the timing, until the line fits.
+                    let when = st.dim(&when);
+                    let line = [
+                        format!("  {label:<lw$} {bar}{amount}  {when}"),
+                        format!("  {label:<lw$} {amount}  {when}"),
+                    ]
+                    .into_iter()
+                    .find(|l| cells(l) <= st.width)
+                    .unwrap_or_else(|| format!("  {label:<lw$} {amount}"));
+                    o.push(line);
+                }
+            }
+        }
+    }
+    o
+}
+
+fn render_provider(o: &mut Vec<String>, st: &Style, p: &Value, tz: &TimeZone, lw: usize) {
     let plan = p["plan"].as_str().map(|s| s.to_uppercase()).unwrap_or_default();
-    println!(
+    o.push(format!(
         "{}  {}",
         st.bold(&st.cyan(p["name"].as_str().unwrap_or("?"))),
         st.dim(&plan)
-    );
+    ));
     let limits: Vec<&Value> = arr(&p["limits"]).collect();
     for l in &limits {
-        render_limit(st, l, &limits, tz, lw);
+        render_limit(o, st, l, &limits, tz, lw);
     }
     for n in arr(&p["notes"]) {
-        print_wrapped(n.as_str().unwrap_or(""), st.width - 4, "  · ", "    ", |s| st.dim(s));
+        print_wrapped(o, n.as_str().unwrap_or(""), st.width - 4, "  · ", "    ", |s| st.dim(s));
     }
     if let Some(d) = p.get("details").filter(|d| !d.is_null()) {
-        render_zai_details(st, d, tz);
+        render_zai_details(o, st, d, tz);
     }
 }
 
-fn render_limit(st: &Style, l: &Value, all: &[&Value], tz: &TimeZone, lw: usize) {
+fn render_limit(
+    o: &mut Vec<String>,
+    st: &Style,
+    l: &Value,
+    all: &[&Value],
+    tz: &TimeZone,
+    lw: usize,
+) {
     let used = f(&l["used_percent"]);
     let left = f(&l["remaining_percent"]);
     let label = truncate(l["label"].as_str().unwrap_or("?"), lw);
@@ -423,34 +534,34 @@ fn render_limit(st: &Style, l: &Value, all: &[&Value], tz: &TimeZone, lw: usize)
         .collect();
     if st.wide() {
         let room = st.width.saturating_sub(cells(&head) + 2);
-        println!("{head}  {}", fit(parts, room));
+        o.push(format!("{head}  {}", fit(parts, room)));
         if !breakdown.is_empty() {
             let indent = lw + 3;
-            println!(
+            o.push(format!(
                 "{}{}",
                 " ".repeat(indent),
                 st.dim(&truncate(&breakdown.join(" · "), st.width - indent))
-            );
+            ));
         }
     } else {
-        println!("{head}");
-        println!("    {}", fit(parts, st.width - 4));
+        o.push(head.to_string());
+        o.push(format!("    {}", fit(parts, st.width - 4)));
         if !breakdown.is_empty() {
-            println!("    {}", st.dim(&truncate(&breakdown.join(" · "), st.width - 4)));
+            o.push(format!("    {}", st.dim(&truncate(&breakdown.join(" · "), st.width - 4))));
         }
     }
 }
 
-fn render_zai_details(st: &Style, d: &Value, tz: &TimeZone) {
+fn render_zai_details(o: &mut Vec<String>, st: &Style, d: &Value, tz: &TimeZone) {
     let hours = d["window"]["hours"].as_i64().unwrap_or(0);
     let md = &d["models"];
     let calls = format!("  {} calls {}", st.dim(&format!("last {hours}h:")), st.bold(&human(f(&md["calls"]))));
     let tokens = format!("tokens {}", st.bold(&human(f(&md["tokens"]))));
     if cells(&calls) + 3 + cells(&tokens) <= st.width {
-        println!("{calls}   {tokens}");
+        o.push(format!("{calls}   {tokens}"));
     } else {
-        println!("{calls}");
-        println!("  {tokens}");
+        o.push(calls.to_string());
+        o.push(format!("  {tokens}"));
     }
     let hourly: Vec<&Value> = arr(&md["hourly"]).collect();
     if let (Some(first), Some(last)) = (hourly.first(), hourly.last()) {
@@ -461,20 +572,20 @@ fn render_zai_details(st: &Style, d: &Value, tz: &TimeZone) {
         let spark = format!("  {label} {}", st.cyan(&line));
         let peak = st.dim(&format!("peak {}/h", human(peak)));
         if cells(&spark) + 2 + cells(&peak) <= st.width {
-            println!("{spark}  {peak}");
+            o.push(format!("{spark}  {peak}"));
         } else {
-            println!("{spark}");
-            println!("  {peak}");
+            o.push(spark.to_string());
+            o.push(format!("  {peak}"));
         }
         let fmt = if st.width >= 50 { "%Y-%m-%d %H:%M %Z" } else { "%d %b %H:%M" };
-        println!(
+        o.push(format!(
             "  {}",
             st.dim(&format!(
                 "{} → {}",
                 local(&first["start"], tz, fmt),
                 local(&last["start"], tz, fmt)
             ))
-        );
+        ));
     }
     // "  name tokens(9)  bar pct": 2 + nw + 1 + 9 + 2 + (bar + 1) + 4.
     // Below 45 columns, drop the bar and narrow the name.
@@ -493,30 +604,34 @@ fn render_zai_details(st: &Style, d: &Value, tz: &TimeZone) {
         } else {
             format!("{}{} ", st.cyan(&"▇".repeat(filled)), " ".repeat(bar_w - filled))
         };
-        println!(
+        o.push(format!(
             "  {:<nw$} {:>9}  {bar}{}",
             truncate(x["model"].as_str().unwrap_or("?"), nw),
             human(f(&x["tokens"])),
             st.dim(&format!("{pct:>3.0}%"))
-        );
+        ));
     }
     let tools: Vec<&Value> = arr(&d["tools"]["by_tool"]).collect();
     if tools.is_empty() {
-        println!("  {}", st.dim("no tool calls"));
+        o.push(format!("  {}", st.dim("no tool calls")));
     }
     for x in tools {
-        println!(
+        o.push(format!(
             "  {:<nw$} {:>9}",
             truncate(x["name"].as_str().unwrap_or("?"), nw),
             f(&x["calls"])
-        );
+        ));
     }
 }
 
 // --------------------------------------------------- doctor and errors
 
 pub fn render_doctor(st: &Style, d: &Value, errors: &[Fail]) {
-    let nw = 16;
+    // Name column: the longest check name.
+    let nw = arr(&d["checks"])
+        .map(|c| c["name"].as_str().unwrap_or("").chars().count())
+        .max()
+        .unwrap_or(8);
     for c in arr(&d["checks"]) {
         let mark = match c["ok"].as_bool() {
             Some(true) => st.green("✓"),
@@ -525,10 +640,15 @@ pub fn render_doctor(st: &Style, d: &Value, errors: &[Fail]) {
         };
         let name = c["name"].as_str().unwrap_or("?");
         let detail = c["detail"].as_str().unwrap_or("");
-        // Name and detail on one line when both fit; otherwise the detail
-        // goes on its own lines below the name.
-        if name.chars().count() <= nw && nw + 3 + detail.chars().count() <= st.width {
-            println!("{mark} {name:<nw$} {detail}");
+        // Name and detail on one line when both fit. Otherwise wrap the
+        // detail in its column, or below the name when the column is narrow.
+        let first = format!("{mark} {name:<nw$} ");
+        if nw + 3 + detail.chars().count() <= st.width {
+            println!("{first}{detail}");
+        } else if st.width >= nw + 3 + 24 {
+            for line in wrap(detail, st.width, &first, &" ".repeat(nw + 3)) {
+                println!("{line}");
+            }
         } else {
             println!("{mark} {name}");
             for line in wrap(detail, st.width, "    ", "    ") {
@@ -558,6 +678,141 @@ pub fn render_error(st: &Style, e: &Fail) {
     for line in wrap(&hint, st.width, &format!("  {} ", st.dim("hint:")), "        ") {
         eprintln!("{line}");
     }
+}
+
+/// Print a plain message, wrapped to the width.
+pub fn print_text(st: &Style, message: &str) {
+    for line in wrap(message, st.width, "", "  ") {
+        println!("{line}");
+    }
+}
+
+/// Show a path under the home directory as `~/…`.
+pub fn tilde(path: &str) -> String {
+    match std::env::var("HOME") {
+        Ok(home) if !home.is_empty() && path.starts_with(&home) => {
+            format!("~{}", &path[home.len()..])
+        }
+        _ => path.to_string(),
+    }
+}
+
+/// Reflow help text to `width`. Returns the text unchanged when it fits.
+///
+/// Understands three shapes of line:
+/// - paragraphs: unindented lines, joined until a line ends in ':' or '.';
+/// - entries: indented "term  description" lines, where a deeper line at
+///   the description column continues the description;
+/// - other indented lines, wrapped with a hanging indent.
+pub fn reflow_help(text: &str, width: usize) -> String {
+    let width = width.max(MIN_WIDTH);
+    if text.lines().all(|l| l.chars().count() <= width) {
+        return text.to_string();
+    }
+    enum Item {
+        Blank,
+        Para(String),
+        Entry { indent: usize, term: String, col: usize, desc: String },
+        Line { indent: usize, text: String },
+    }
+    let mut items: Vec<Item> = vec![];
+    for line in text.lines() {
+        let body = line.trim_start();
+        let indent = line.len() - body.len();
+        if body.is_empty() {
+            items.push(Item::Blank);
+            continue;
+        }
+        if indent == 0 {
+            // A line ending in ':' or '.' ends its paragraph.
+            if let Some(Item::Para(p)) = items.last_mut()
+                && !p.ends_with(':')
+                && !p.ends_with('.')
+            {
+                p.push(' ');
+                p.push_str(body);
+                continue;
+            }
+            items.push(Item::Para(body.to_string()));
+            continue;
+        }
+        if let Some(Item::Entry { col, desc, .. }) = items.last_mut()
+            && indent == *col
+        {
+            desc.push(' ');
+            desc.push_str(body);
+            continue;
+        }
+        if let Some(gap) = body.find("  ") {
+            let rest = &body[gap..];
+            let desc = rest.trim_start();
+            items.push(Item::Entry {
+                indent,
+                term: body[..gap].to_string(),
+                col: indent + gap + (rest.len() - desc.len()),
+                desc: desc.to_string(),
+            });
+            continue;
+        }
+        items.push(Item::Line { indent, text: body.to_string() });
+    }
+
+    // A run is a block of entries that share a description column. Each
+    // run gets one layout, so a section never mixes layouts:
+    // - in a column, wrapped when needed, if the column has 32+ cells;
+    // - otherwise stacked: term, then the description indented below.
+    let run_stacks = |run: &[Item]| {
+        run.iter().any(|it| match it {
+            Item::Entry { col, desc, .. } => {
+                col + desc.chars().count() > width && width < col + 32
+            }
+            _ => false,
+        })
+    };
+    let mut out: Vec<String> = vec![];
+    let mut i = 0;
+    while i < items.len() {
+        match &items[i] {
+            Item::Blank => out.push(String::new()),
+            Item::Para(p) => out.extend(wrap(p, width, "", "")),
+            Item::Line { indent, text } => {
+                out.extend(wrap(text, width, &" ".repeat(*indent), &" ".repeat(indent + 2)))
+            }
+            Item::Entry { col: run_col, .. } => {
+                let run_col = *run_col;
+                let len = items[i..]
+                    .iter()
+                    .take_while(|it| matches!(it, Item::Entry { col, .. } if *col == run_col))
+                    .count();
+                let run = &items[i..i + len];
+                let stacked = run_stacks(run);
+                let base = run
+                    .iter()
+                    .filter_map(|it| match it {
+                        Item::Entry { indent, .. } => Some(*indent),
+                        _ => None,
+                    })
+                    .min()
+                    .unwrap_or(2);
+                for it in run {
+                    let Item::Entry { indent, term, col, desc } = it else { continue };
+                    let pad = " ".repeat(*indent);
+                    if stacked {
+                        out.push(format!("{pad}{term}"));
+                        let deeper = " ".repeat(base + 6);
+                        out.extend(wrap(desc, width, &deeper, &deeper));
+                    } else {
+                        let first = format!("{pad}{term:<w$}", w = col - indent);
+                        out.extend(wrap(desc, width, &first, &" ".repeat(*col)));
+                    }
+                }
+                i += len;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.join("\n")
 }
 
 pub fn render_warning(st: &Style, message: &str) {

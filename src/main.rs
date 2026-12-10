@@ -32,7 +32,11 @@ Usage:
 Options:
   -p, --provider LIST  providers to show, comma-separated: zai,claude,codex,agy
                        (default: all; providers that are not set up are skipped)
+  -s, --short          one line per limit (default when the full view is
+                       taller than the terminal)
+      --full           always use the full view
   -d, --details        add z.ai model and tool usage for the --hours window
+                       (implies --full)
   -H, --hours N        window for --details in hours, 1-744 (default 24)
       --tz NAME        IANA time zone for this run, for example Europe/Zagreb
   -o, --output FORMAT  text or json (default: text on a TTY, json otherwise)
@@ -54,44 +58,51 @@ Providers and their sources (read-only; credential files are never written):
   agy     `agy usage --json`
 
 Environment:
-  ZAI_API_KEY          z.ai API key
+  ZAI_API_KEY         z.ai API key
   HEADROOM_TZ         time zone; overrides the config file
   HEADROOM_OUTPUT     default output format (text or json)
   HEADROOM_PROVIDERS  default provider list; overrides the config file
 
 Config file: $XDG_CONFIG_HOME/headroom/config (default
-~/.config/headroom/config). Lines of `key = value`:
+~/.config/headroom/config), with lines of `key = value`:
   tz = Europe/Zagreb
   providers = claude,codex
 Order: flag, then environment, then config file, then default.
 
 JSON output (schema_version \"2\"): one object on stdout, also on error.
-  {schema_version, command, status: \"ok\"|\"partial\"|\"error\", data,
-   errors[], warnings[], metrics{duration_ms, http_requests, retries,
-   subprocesses}}
-  error:   {class, code, message, retryable, hint, provider?}
-  warning: {code, message, provider?}
-  status data: timezone{name, source}, now,
-    providers[{id, name, status: \"ok\"|\"error\"|\"skipped\", plan,
-      limits[{kind, label, window, used_percent, remaining_percent, used,
-              limit, remaining, reset_at, reset_in_seconds, group, active,
-              blocked_by, breakdown?}],
-      notes[], skip_reason, error, duration_ms, details?}]
-    details (zai, --details): window, models{calls, tokens, by_model[],
-      hourly[]}, tools{calls, by_tool[]}
-  doctor data: checks[{name, ok, detail}]  (ok is null when skipped)
-  Times are RFC 3339 in the display time zone. null means not reported.
-  active is false when nothing is used yet, so the window has not started
-  and reset_at may only be an estimate. blocked_by names a used-up limit in
-  the same group (for example a weekly limit that blocks the 5h limit).
+  envelope  schema_version, command, status (ok, partial, or error),
+            data, errors[], warnings[], metrics{duration_ms,
+            http_requests, retries, subprocesses}
+  error     class, code, message, retryable, hint, provider?
+  warning   code, message, provider?
+  status    data.timezone{name, source}, data.now, data.providers[]
+  provider  id, name, status (ok, error, or skipped), plan, limits[],
+            notes[], skip_reason, error, duration_ms, details?
+  limit     kind, label, window, used_percent, remaining_percent, used,
+            limit, remaining, reset_at, reset_in_seconds, group,
+            active, blocked_by, breakdown?
+  details   z.ai with --details: window, models{calls, tokens,
+            by_model[], hourly[]}, tools{calls, by_tool[]}
+  doctor    data.checks[{name, ok, detail}]; ok is null when skipped
+Times are RFC 3339 in the display time zone. null means not reported.
+active is false when nothing is used yet: the window has not started,
+and reset_at may only be an estimate. blocked_by names a used-up limit
+in the same group, for example a weekly limit that blocks the 5h limit.
 
-Exit codes:
-  0 ok  1 internal  2 input  3 auth  4 network  5 api  6 io  7 setup
-  8 partial (some providers worked, some failed)
+Exit codes: 0 ok, 1 internal, 2 input, 3 auth, 4 network, 5 api, 6 io,
+7 setup, 8 partial (some providers worked, some failed).
 Retryable: network.*, except network.request; api.rate_limited,
-  api.server_error, api.bad_response.";
+api.server_error, api.bad_response.";
 
 // ------------------------------------------------------------- arguments
+
+#[derive(Clone, Copy, PartialEq)]
+enum Layout {
+    /// Short when the full view is taller than the terminal.
+    Auto,
+    Short,
+    Full,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Output {
@@ -125,6 +136,7 @@ struct Args {
     tz: Option<String>,
     providers: Option<String>,
     details: bool,
+    layout: Layout,
     output: Output,
     color: bool,
     width: Option<usize>,
@@ -184,6 +196,7 @@ fn parse_args(argv: &[String], output: Output) -> Result<Args, Fail> {
         tz: None,
         providers: None,
         details: false,
+        layout: Layout::Auto,
         output,
         color: std::env::var_os("NO_COLOR").is_none(),
         width: None,
@@ -219,6 +232,8 @@ fn parse_args(argv: &[String], output: Output) -> Result<Args, Fail> {
                 });
             }
             "-d" | "--details" => args.details = true,
+            "-s" | "--short" => args.layout = Layout::Short,
+            "--full" => args.layout = Layout::Full,
             "-H" | "--hours" => args.hours = parse_num(flag, &value()?, 1, 744)?,
             "--tz" => args.tz = Some(value()?),
             "-o" | "--output" => {
@@ -248,6 +263,9 @@ fn parse_args(argv: &[String], output: Output) -> Result<Args, Fail> {
         }
     }
     args.cmd = cmd.unwrap_or(Cmd::Status);
+    if args.details && args.layout == Layout::Auto {
+        args.layout = Layout::Full;
+    }
     if args.output == Output::Text && !std::io::stdout().is_terminal() {
         args.color = false;
     }
@@ -539,8 +557,8 @@ fn run_doctor(args: &Args, m: &mut Metrics) -> Result<Outcome, Fail> {
         "config".into(),
         Ok(config_path().and_then(|p| {
             Ok(match read_config()? {
-                None => format!("{} not present (optional)", p.display()),
-                Some(_) => format!("{} found", p.display()),
+                None => format!("{} (none; optional)", render::tilde(&p.display().to_string())),
+                Some(_) => format!("{} (found)", render::tilde(&p.display().to_string())),
             })
         })),
     );
@@ -572,9 +590,10 @@ fn run_doctor(args: &Args, m: &mut Metrics) -> Result<Outcome, Fail> {
             ProviderResult::Ok(rep) => check(
                 name,
                 Ok(Ok(format!(
-                    "ok, plan {}, {} limits, {ms} ms",
+                    "plan {} · {} limits · {:.1}s",
                     rep.plan.as_deref().unwrap_or("n/a"),
-                    rep.limits.len()
+                    rep.limits.len(),
+                    ms as f64 / 1000.0
                 ))),
             ),
             ProviderResult::Skipped(why) => check(name, Err(why)),
@@ -651,12 +670,13 @@ fn main() {
     let mut m = Metrics::default();
     let detected = detect_output(&argv);
 
-    let (command, output, color, width, result) = match parse_args(&argv, detected) {
-        Err(e) => ("unknown", detected, false, None, Err(e)),
+    let (command, output, color, width, layout, result) = match parse_args(&argv, detected) {
+        Err(e) => ("unknown", detected, false, None, Layout::Auto, Err(e)),
         Ok(args) => {
             let result = match &args.cmd {
                 Cmd::Help => {
-                    println!("{HELP}");
+                    let width = args.width.unwrap_or_else(render::terminal_width);
+                    println!("{}", render::reflow_help(HELP, width));
                     return;
                 }
                 Cmd::Version => Ok(Outcome::data(json!({ "version": VERSION }))),
@@ -664,7 +684,7 @@ fn main() {
                 Cmd::Doctor => run_doctor(&args, &mut m),
                 Cmd::SetTz(name) => run_set_tz(name),
             };
-            (args.cmd.name(), args.output, args.color, args.width, result)
+            (args.cmd.name(), args.output, args.color, args.width, args.layout, result)
         }
     };
 
@@ -705,15 +725,29 @@ fn main() {
         Output::Text => {
             let st = Style::new(color, width.unwrap_or_else(render::terminal_width));
             match (command, &data, &tz) {
-                ("status", Some(d), Some(tz)) => render::render_status(&st, d, tz),
+                ("status", Some(d), Some(tz)) => {
+                    let full = render::render_status(&st, d, tz);
+                    // Warnings and the next prompt also take a row each.
+                    let short = match layout {
+                        Layout::Short => true,
+                        Layout::Full => false,
+                        Layout::Auto => render::terminal_rows()
+                            .is_some_and(|rows| full.len() + warnings.len() + 1 > rows),
+                    };
+                    let lines = if short { render::render_status_short(&st, d, tz) } else { full };
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
                 ("doctor", Some(d), _) => render::render_doctor(&st, d, &errors),
-                ("set-tz", Some(d), _) => match d["timezone"].as_str() {
-                    Some(name) => println!(
-                        "Saved time zone {name} to {}",
-                        d["config_path"].as_str().unwrap_or("?")
-                    ),
-                    None => println!("Cleared the saved time zone. Using the system time zone."),
-                },
+                ("set-tz", Some(d), _) => {
+                    let path = render::tilde(d["config_path"].as_str().unwrap_or("?"));
+                    let msg = match d["timezone"].as_str() {
+                        Some(name) => format!("Saved time zone {name} to {path}"),
+                        None => format!("Cleared the saved time zone in {path}. Using the system time zone."),
+                    };
+                    render::print_text(&st, &msg);
+                }
                 ("version", Some(d), _) => {
                     println!("room (headroom) {}", d["version"].as_str().unwrap_or("?"))
                 }

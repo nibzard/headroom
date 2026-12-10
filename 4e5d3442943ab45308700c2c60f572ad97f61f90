@@ -1,0 +1,26 @@
+# Design: Short view and reflowed help
+
+## Problem
+In real Rex terminals, the iPhone is 49x45, or 49x24 with the keyboard
+open. The full status view is 34 lines, and --help was written for 80
+columns (41 lines overflowed).
+
+## Approach
+- The status renderer builds a Vec<String>, so main can measure the full
+  view before it prints. Auto layout: short when lines + warnings + prompt
+  exceed LINES or the terminal rows. Only when stdout is a terminal.
+  -s/--full override; -d implies --full.
+- The short view: one line per limit (label, small bar, "% left" or
+  "blocked", time to reset). It drops the bar, then the time, to fit.
+- reflow_help parses the help text into paragraphs, "term  description"
+  entries, and plain indented lines. Each run of entries with one
+  description column gets a single layout (column or stacked).
+  At 80+ columns the help is unchanged.
+
+## Key Trade-offs
+- The help stays one string, readable in the source; the reflow relies on
+  its formatting rules (2+ spaces between term and description).
+- Pretty JSON is not wrapped on narrow terminals; it is data.
+
+## References
+- Verified with rex run / rex block call resize / rex capture --unwrap.

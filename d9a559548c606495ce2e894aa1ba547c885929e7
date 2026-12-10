@@ -1,0 +1,6 @@
+# TODO
+- Check whether the Claude usage API sends Retry-After on 429.
+- Check the Claude response for Max or Team plans (seven_day_opus).
+- Check for multiple Codex rateLimitsByLimitId entries on other plans.
+- Capture agy usage output when signed out and map it to auth errors.
+- Add unit tests for the provider parsers with recorded responses.

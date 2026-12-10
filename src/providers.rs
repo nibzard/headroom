@@ -1,0 +1,632 @@
+//! Usage providers: z.ai, Claude Code, Codex, and Antigravity (agy).
+//!
+//! Each provider reports whether it is set up (`unavailable`) and fetches
+//! its limits (`fetch`). Providers never write credential files.
+
+use crate::common::*;
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+pub const ALL: [&str; 4] = ["zai", "claude", "codex", "agy"];
+
+pub fn display_name(id: &str) -> &'static str {
+    match id {
+        "zai" => "z.ai",
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        "agy" => "Antigravity",
+        _ => "?",
+    }
+}
+
+/// Returns why a provider cannot run, or None when it is set up.
+pub fn unavailable(id: &str) -> Option<String> {
+    match id {
+        "zai" => std::env::var("ZAI_API_KEY")
+            .ok()
+            .filter(|k| !k.trim().is_empty())
+            .is_none()
+            .then(|| "ZAI_API_KEY is not set".to_string()),
+        "claude" => (!claude_credentials_path().is_file()).then(|| {
+            format!(
+                "no Claude Code login at {}",
+                claude_credentials_path().display()
+            )
+        }),
+        "codex" => which("codex")
+            .is_none()
+            .then(|| "codex is not on PATH".to_string()),
+        "agy" => which("agy").is_none().then(|| "agy is not on PATH".to_string()),
+        _ => Some("unknown provider".into()),
+    }
+}
+
+/// The error for a provider the user asked for that is not set up.
+pub fn not_set_up(id: &'static str, reason: String) -> Fail {
+    let hint = match id {
+        "zai" => "export ZAI_API_KEY=<your z.ai API key>",
+        "claude" => "install Claude Code and sign in with `claude` (subscription login)",
+        "codex" => "install Codex and sign in with `codex login`",
+        "agy" => "install the Antigravity CLI (agy) and sign in",
+        _ => "",
+    };
+    Fail::new("setup.not_configured", reason, false, hint).for_provider(id)
+}
+
+pub fn fetch(id: &'static str, ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
+    let r = match id {
+        "zai" => zai(ctx, m),
+        "claude" => claude(ctx, m),
+        "codex" => codex(ctx, m),
+        "agy" => agy(ctx, m),
+        _ => Err(bad_arg(format!("unknown provider '{id}'"))),
+    };
+    r.map_err(|e| e.for_provider(id))
+}
+
+// ------------------------------------------------------------------ z.ai
+
+const ZAI_BASE: &str = "https://api.z.ai/api/monitor/usage";
+/// The z.ai monitor API reads and writes times in Beijing time (UTC+8).
+const ZAI_SERVER_TZ: &str = "Asia/Shanghai";
+
+fn zai_get(
+    agent: &ureq::Agent,
+    key: &str,
+    path: &str,
+    query: &[(&str, &str)],
+    ctx: &Ctx,
+    m: &mut Metrics,
+) -> Result<Value, Fail> {
+    let url = format!("{ZAI_BASE}/{path}");
+    let headers = [("Authorization", key), ("Accept-Language", "en-US,en")];
+    let (status, body) = http_get(agent, &url, &headers, query, ctx.max_retries, m)?;
+    if status != 200 {
+        return Err(Fail::new(
+            "api.http_status",
+            format!("z.ai {path}: HTTP {status}"),
+            false,
+            "the API endpoint may have changed",
+        ));
+    }
+    let v = parse_json(&format!("z.ai {path}"), &body)?;
+    if v["success"].as_bool() == Some(true) {
+        return Ok(v);
+    }
+    let code = v["code"].as_i64().unwrap_or(0);
+    let msg = v["msg"].as_str().unwrap_or("unknown API error");
+    Err(match code {
+        401 => Fail::new(
+            "auth.invalid_key",
+            format!("z.ai: {msg}"),
+            false,
+            "check that ZAI_API_KEY is a valid, active z.ai key",
+        ),
+        1001 => Fail::new(
+            "auth.missing_key",
+            format!("z.ai: {msg}"),
+            false,
+            "export ZAI_API_KEY=<your z.ai API key>",
+        ),
+        _ => Fail::new(
+            "api.error",
+            format!("z.ai {path}: API code {code}: {msg}"),
+            false,
+            "check the request; the API format may have changed",
+        ),
+    })
+}
+
+fn zai(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
+    let key = std::env::var("ZAI_API_KEY").unwrap_or_default();
+    let agent = http_agent(ctx.timeout_ms);
+    let quota = zai_get(&agent, &key, "quota/limit", &[], ctx, m)?;
+    let q = &quota["data"];
+
+    let limits = arr(&q["limits"])
+        .map(|l| {
+            let reset = l["nextResetTime"]
+                .as_i64()
+                .and_then(|ms| Timestamp::from_millisecond(ms).ok())
+                .and_then(plausible);
+            let pct = f(&l["percentage"]);
+            let mut lim = match l["type"].as_str() {
+                Some("TOKENS_LIMIT") => Limit::new("tokens_5h", "Tokens (5h)", "5h", pct, reset),
+                Some("TIME_LIMIT") => {
+                    Limit::new("mcp_calls_monthly", "MCP calls (monthly)", "monthly", pct, reset)
+                }
+                other => {
+                    let t = other.unwrap_or("unknown").to_lowercase();
+                    Limit::new(t.clone(), t, "unknown", pct, reset)
+                }
+            };
+            lim.used = l["currentValue"].as_f64();
+            lim.limit = l["usage"].as_f64();
+            lim.remaining = l["remaining"].as_f64();
+            lim.breakdown = arr(&l["usageDetails"])
+                .map(|d| (d["modelCode"].as_str().unwrap_or("?").to_string(), f(&d["usage"])))
+                .collect();
+            lim
+        })
+        .collect();
+
+    let details = if ctx.details {
+        Some(zai_details(&agent, &key, ctx, m)?)
+    } else {
+        None
+    };
+    Ok(Report {
+        plan: q["level"].as_str().map(String::from),
+        limits,
+        notes: vec![],
+        details,
+    })
+}
+
+/// Model and tool usage over the last `ctx.hours` hours.
+fn zai_details(agent: &ureq::Agent, key: &str, ctx: &Ctx, m: &mut Metrics) -> Result<Value, Fail> {
+    let server = TimeZone::get(ZAI_SERVER_TZ).map_err(|e| {
+        Fail::new("internal.tzdb", format!("missing {ZAI_SERVER_TZ}: {e}"), false, "install tzdata")
+    })?;
+    let start = ctx.now - SignedDuration::from_hours(ctx.hours);
+    let fmt_server = |ts: Timestamp| {
+        ts.to_zoned_datetime(server.clone())
+            .strftime("%Y-%m-%d %H:%M:%S")
+            .to_string()
+    };
+    let (s, e) = (fmt_server(start), fmt_server(ctx.now));
+    let range = [("startTime", s.as_str()), ("endTime", e.as_str())];
+    let models = zai_get(agent, key, "model-usage", &range, ctx, m)?;
+    let tools = zai_get(agent, key, "tool-usage", &range, ctx, m)?;
+
+    // Sum the hourly series per model: the API's per-model `totalTokens`
+    // ignores the requested time window.
+    let md = &models["data"];
+    let mut by_model: Vec<(String, f64)> = arr(&md["modelDataList"])
+        .map(|x| {
+            let sum = arr(&x["tokensUsage"]).map(f).sum();
+            (x["modelName"].as_str().unwrap_or("?").to_string(), sum)
+        })
+        .filter(|(_, t)| *t > 0.0)
+        .collect();
+    by_model.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let total: f64 = by_model.iter().map(|x| x.1).sum();
+    let by_model: Vec<Value> = by_model
+        .into_iter()
+        .map(|(model, tokens)| {
+            let share = if total > 0.0 { tokens / total * 100.0 } else { 0.0 };
+            json!({ "model": model, "tokens": tokens as u64, "share_percent": (share * 10.0).round() / 10.0 })
+        })
+        .collect();
+    let hourly: Vec<Value> = arr(&md["x_time"])
+        .zip(arr(&md["tokensUsage"]))
+        .zip(arr(&md["modelCallCount"]))
+        .map(|((t, tok), calls)| {
+            json!({
+                "start": t.as_str().and_then(|s| civil_to_zone(s, &server, &ctx.tz)).map(|z| rfc3339(&z)),
+                "tokens": tok,
+                "calls": calls,
+            })
+        })
+        .collect();
+    let by_tool: Vec<Value> = arr(&tools["data"]["totalUsage"]["toolSummaryList"])
+        .map(|x| {
+            json!({
+                "tool": x["toolCode"],
+                "name": x.get("toolNameI18n").or(x.get("toolCode")),
+                "calls": x["totalUsageCount"],
+            })
+        })
+        .collect();
+    let tool_calls: f64 = by_tool.iter().map(|x| f(&x["calls"])).sum();
+
+    let local = |ts: Timestamp| rfc3339(&ts.to_zoned_datetime(ctx.tz.clone()));
+    Ok(json!({
+        "window": { "hours": ctx.hours, "start": local(start), "end": local(ctx.now) },
+        "models": {
+            "calls": md["totalUsage"]["totalModelCallCount"],
+            "tokens": md["totalUsage"]["totalTokensUsage"],
+            "by_model": by_model,
+            "hourly": hourly,
+        },
+        "tools": { "calls": tool_calls as u64, "by_tool": by_tool },
+    }))
+}
+
+// ----------------------------------------------------------- Claude Code
+
+fn claude_credentials_path() -> PathBuf {
+    let dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".claude")
+        });
+    dir.join(".credentials.json")
+}
+
+fn claude(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
+    let relogin = "run `claude` once to refresh the login (or /login), then retry";
+    let path = claude_credentials_path();
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        Fail::new(
+            "io.credentials_read",
+            format!("cannot read {}: {e}", path.display()),
+            false,
+            "check the file permissions",
+        )
+    })?;
+    let cred: Value = serde_json::from_str(&text).map_err(|e| {
+        Fail::new(
+            "io.credentials_parse",
+            format!("{} is not valid JSON: {e}", path.display()),
+            false,
+            relogin,
+        )
+    })?;
+    let oauth = &cred["claudeAiOauth"];
+    let token = oauth["accessToken"].as_str().filter(|t| !t.is_empty()).ok_or_else(|| {
+        Fail::new(
+            "auth.not_logged_in",
+            "Claude Code has no subscription (OAuth) login",
+            false,
+            "sign in to Claude Code with a Claude subscription",
+        )
+    })?;
+    if let Some(exp) = oauth["expiresAt"].as_i64() {
+        if exp <= ctx.now.as_millisecond() {
+            return Err(Fail::new(
+                "auth.expired",
+                "the Claude Code access token has expired",
+                false,
+                relogin,
+            ));
+        }
+    }
+
+    let bearer = format!("Bearer {token}");
+    let ua = format!("headroom/{VERSION}");
+    let headers = [
+        ("Authorization", bearer.as_str()),
+        ("anthropic-beta", "oauth-2025-04-20"),
+        ("User-Agent", ua.as_str()),
+    ];
+    let (v, cache_note) = claude_usage(ctx, m, &headers, relogin)?;
+
+    let windows = [
+        ("five_hour", "session_5h", "Session (5h)", "5h"),
+        ("seven_day", "weekly", "Weekly (all models)", "weekly"),
+        ("seven_day_opus", "weekly_opus", "Weekly (Opus)", "weekly"),
+        ("seven_day_sonnet", "weekly_sonnet", "Weekly (Sonnet)", "weekly"),
+    ];
+    let limits = windows
+        .iter()
+        .filter_map(|(key, kind, label, window)| {
+            let w = &v[*key];
+            let pct = w["utilization_precise"].as_f64().or(w["utilization"].as_f64())?;
+            let reset = w["resets_at"].as_str().and_then(|s| s.parse::<Timestamp>().ok());
+            Some(Limit::new(*kind, *label, *window, pct, reset))
+        })
+        .collect();
+
+    let mut notes: Vec<String> = cache_note.into_iter().collect();
+    let extra = &v["extra_usage"];
+    if extra["is_enabled"].as_bool() == Some(true) {
+        notes.push(match extra["utilization"].as_f64() {
+            Some(u) => format!("extra usage on, {u:.0}% of the monthly limit used"),
+            None => "extra usage on".to_string(),
+        });
+    }
+    Ok(Report {
+        plan: oauth["subscriptionType"].as_str().map(String::from),
+        limits,
+        notes,
+        details: None,
+    })
+}
+
+/// The Claude usage endpoint has a strict rate limit. Reuse a response
+/// younger than this many seconds instead of asking again.
+const CLAUDE_CACHE_FRESH_SECS: i64 = 60;
+/// On HTTP 429, show a cached response up to this age, with a note.
+const CLAUDE_CACHE_STALE_SECS: i64 = 6 * 3600;
+
+fn cache_path(name: &str) -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    Some(base.join("headroom").join(name))
+}
+
+/// Returns the cached body and its age in seconds.
+fn read_cache(name: &str, now: i64) -> Option<(Value, i64)> {
+    let text = std::fs::read_to_string(cache_path(name)?).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let age = now - v["fetched_at"].as_i64()?;
+    (age >= 0).then(|| (v["body"].clone(), age))
+}
+
+fn write_cache(name: &str, now: i64, body: &Value) {
+    if let Some(path) = cache_path(name) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, json!({ "fetched_at": now, "body": body }).to_string());
+    }
+}
+
+fn age_text(secs: i64) -> String {
+    match secs {
+        s if s < 120 => format!("{s}s"),
+        s if s < 7200 => format!("{} min", s / 60),
+        s => format!("{} h", s / 3600),
+    }
+}
+
+/// Fetch the Claude usage JSON, using the cache as described above.
+/// Returns the body and a note when the data comes from the cache.
+fn claude_usage(
+    ctx: &Ctx,
+    m: &mut Metrics,
+    headers: &[(&str, &str)],
+    relogin: &str,
+) -> Result<(Value, Option<String>), Fail> {
+    const CACHE: &str = "claude-usage.json";
+    let now = ctx.now.as_second();
+    let cached = read_cache(CACHE, now);
+    if let Some((body, age)) = &cached {
+        if *age < CLAUDE_CACHE_FRESH_SECS {
+            return Ok((body.clone(), Some(format!("cached {} ago", age_text(*age)))));
+        }
+    }
+
+    let agent = http_agent(ctx.timeout_ms);
+    let url = "https://api.anthropic.com/api/oauth/usage";
+    // No retries: retrying makes the rate limit worse.
+    let result = http_get(&agent, url, headers, &[], 0, m).and_then(|(status, body)| match status {
+        200 => parse_json("Claude usage API", &body),
+        401 | 403 => Err(Fail::new(
+            "auth.invalid_key",
+            format!("Claude usage API rejected the login token (HTTP {status})"),
+            false,
+            relogin,
+        )),
+        _ => Err(Fail::new(
+            "api.http_status",
+            format!("Claude usage API: HTTP {status}"),
+            false,
+            "the endpoint is internal to Claude Code and may have changed",
+        )),
+    });
+    match result {
+        Ok(v) => {
+            write_cache(CACHE, now, &v);
+            Ok((v, None))
+        }
+        Err(e) if e.code == "api.rate_limited" => match cached {
+            Some((body, age)) if age < CLAUDE_CACHE_STALE_SECS => Ok((
+                body,
+                Some(format!("rate limited; showing data from {} ago", age_text(age))),
+            )),
+            _ => Err(Fail {
+                hint: "the Claude usage API is rate limited; wait a few minutes and retry".into(),
+                ..e
+            }),
+        },
+        Err(e) => Err(e),
+    }
+}
+
+// ----------------------------------------------------------------- Codex
+
+/// Ask the official `codex app-server` for rate limits over JSON-RPC.
+fn codex(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
+    let bin = which("codex").unwrap_or_else(|| "codex".into());
+    m.subprocesses += 1;
+    let mut child = Command::new(bin)
+        .arg("app-server")
+        .current_dir(std::env::temp_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            Fail::new(
+                "setup.spawn_failed",
+                format!("cannot start `codex app-server`: {e}"),
+                false,
+                "check that codex is installed and runs",
+            )
+        })?;
+
+    let requests = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize",
+               "params":{"clientInfo":{"name":"headroom","version":VERSION}}}),
+        json!({"jsonrpc":"2.0","method":"initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read"}),
+    ];
+    let mut stdin = child.stdin.take();
+    if let Some(w) = stdin.as_mut() {
+        for r in &requests {
+            let _ = writeln!(w, "{r}");
+        }
+        let _ = w.flush();
+    }
+
+    let (tx, rx) = mpsc::channel::<String>();
+    let stdout = child.stdout.take();
+    std::thread::spawn(move || {
+        if let Some(out) = stdout {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(ctx.timeout_ms);
+    let response = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(line) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                    if v["id"] == json!(2) {
+                        break Ok(v);
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                break Err(Fail::new(
+                    "network.timeout",
+                    format!("codex app-server did not answer within {} ms", ctx.timeout_ms),
+                    true,
+                    "retry later or raise --timeout-ms",
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                break Err(Fail::new(
+                    "api.bad_response",
+                    "codex app-server exited before it answered",
+                    true,
+                    "run `codex app-server` by hand to see the error",
+                ))
+            }
+        }
+    };
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    let v = response?;
+
+    if let Some(err) = v.get("error") {
+        let msg = err["message"].as_str().unwrap_or("unknown error");
+        return Err(Fail::new(
+            "api.error",
+            format!("codex: {msg}"),
+            false,
+            "check the Codex login with `codex login status`",
+        ));
+    }
+    let r = &v["result"];
+    let mut limits = vec![];
+    let by_id = r["rateLimitsByLimitId"]
+        .as_object()
+        .map(|o| o.values().collect::<Vec<_>>())
+        .unwrap_or_else(|| vec![&r["rateLimits"]]);
+    for rl in by_id {
+        let id = rl["limitId"].as_str().unwrap_or("codex");
+        let name = rl["limitName"].as_str().unwrap_or(id);
+        for key in ["primary", "secondary"] {
+            let w = &rl[key];
+            let Some(pct) = w["usedPercent"].as_f64() else { continue };
+            let mins = w["windowDurationMins"].as_i64().unwrap_or(0);
+            let window = match mins {
+                300 => "5h".to_string(),
+                10080 => "weekly".to_string(),
+                m if m % 1440 == 0 && m > 0 => format!("{}d", m / 1440),
+                m => format!("{}h", m / 60),
+            };
+            let reset = w["resetsAt"]
+                .as_i64()
+                .and_then(|s| Timestamp::from_second(s).ok())
+                .and_then(plausible);
+            let title = |w: &str| if w == "weekly" { "Weekly".to_string() } else { w.to_string() };
+            let (kind, label) = if id == "codex" {
+                (window.clone(), title(&window))
+            } else {
+                (format!("{id}_{window}"), format!("{name} ({window})"))
+            };
+            limits.push(Limit::new(kind, label, window, pct, reset));
+        }
+    }
+
+    let mut notes = vec![];
+    if r["ordinaryUsageAllowed"].as_bool() == Some(false) {
+        notes.push("usage is currently blocked".to_string());
+    }
+    let resets = r["rateLimitResetCredits"]["availableCount"].as_i64().unwrap_or(0);
+    if resets > 0 {
+        notes.push(format!("{resets} free rate limit reset(s) available"));
+    }
+    let credits = &r["rateLimits"]["credits"];
+    if credits["hasCredits"].as_bool() == Some(true) {
+        notes.push(format!("credits balance {}", credits["balance"].as_str().unwrap_or("?")));
+    }
+    Ok(Report {
+        plan: r["rateLimits"]["planType"].as_str().map(String::from),
+        limits,
+        notes,
+        details: None,
+    })
+}
+
+// ----------------------------------------------------------- Antigravity
+
+fn agy(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
+    let bin = which("agy").unwrap_or_else(|| "agy".into());
+    let mut cmd = Command::new(bin);
+    cmd.args(["usage", "--json"]).current_dir(std::env::temp_dir());
+    m.subprocesses += 1;
+    let out = run_with_timeout(cmd, "agy usage", Duration::from_millis(ctx.timeout_ms))?;
+    let v = serde_json::from_str::<Value>(out.stdout.trim()).map_err(|e| {
+        let detail = out.stderr.lines().last().unwrap_or("").trim().to_string();
+        Fail::new(
+            "api.bad_response",
+            format!("agy usage did not print JSON ({e}) {detail}"),
+            !out.success,
+            "run `agy usage` by hand; you may need to sign in",
+        )
+    })?;
+    if v["status"].as_str() != Some("SUCCESS") {
+        return Err(Fail::new(
+            "api.error",
+            format!(
+                "agy usage: {}",
+                v["response"].as_str().unwrap_or("unknown error").trim()
+            ),
+            false,
+            "run `agy usage` by hand; you may need to sign in",
+        ));
+    }
+
+    let mut limits = vec![];
+    for g in arr(&v["command"]["data"]["groups"]) {
+        let group = g["name"].as_str().unwrap_or("?");
+        let short = group
+            .trim_end_matches(" Models")
+            .trim_end_matches(" models")
+            .to_string();
+        for b in arr(&g["buckets"]) {
+            let Some(rem) = b["remaining_fraction"].as_f64() else { continue };
+            let window = b["window"].as_str().unwrap_or("?").to_string();
+            let reset = b["reset_time"]
+                .as_str()
+                .and_then(|s| s.parse::<Timestamp>().ok())
+                .and_then(plausible);
+            let kind = b["id"].as_str().map(String::from).unwrap_or_else(|| {
+                format!("{}_{window}", short.to_lowercase().replace(' ', "_"))
+            });
+            limits.push(Limit::new(
+                kind,
+                format!("{short} ({window})"),
+                window,
+                (1.0 - rem) * 100.0,
+                reset,
+            ));
+        }
+    }
+    Ok(Report {
+        plan: None,
+        limits,
+        notes: vec![],
+        details: None,
+    })
+}

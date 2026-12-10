@@ -28,13 +28,21 @@ Antigravity
 
 ## Install
 
-You need a current stable Rust toolchain.
+Install a prebuilt binary on Linux (x86-64 or ARM64):
 
 ```sh
-cargo install --git https://github.com/nibzard/headroom
+curl -fsSL https://github.com/nibzard/headroom/releases/download/v0.7.0/install.sh | sh
 ```
 
-This installs the `room` binary.
+The installer checks the binary's SHA-256 checksum and installs `room` in
+`~/.local/bin`. Add that directory to your `PATH` if needed. To use a
+different directory, set `ROOM_INSTALL_DIR` for `sh`.
+
+To build from source, use a stable Rust toolchain:
+
+```sh
+cargo install --locked --git https://github.com/nibzard/headroom --tag v0.7.0
+```
 
 ## Use
 
@@ -60,11 +68,11 @@ Run `room --help` for the option list.
 - **Cached** or **rate limited** tells you that the percentages come from
   an earlier reading. The note gives its age.
 
-The text view uses the display time zone for reset times. The full view
-includes a countdown, a bar, and counts when space permits. The bar shows
-the percentage left. The CLI uses the compact view when the full text
-would exceed the terminal height. Use `--short` or `--full` to choose a
-view. `--details` uses the full view by default.
+Both text views use the same quota rows and display time zone. The full
+view adds provider spacing, counts, and countdowns when space permits.
+It can show quota bars at 100 columns or more. The CLI uses the compact
+view when the full view would exceed the terminal height. Use `--short`
+or `--full` to choose a view. `--details` uses the full view by default.
 
 Use `--width` to set the width. Otherwise, `room` checks `COLUMNS`, then
 the terminal width, then uses 80 columns. It moves the status below the

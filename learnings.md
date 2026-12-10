@@ -44,3 +44,6 @@ status and help findings from the sample terminal output.
   the default handler with a small FFI call to `signal`.
 - jiff 1.x renamed `Zoned` to `ZonedDateTime` and `to_zoned` to
   `to_zoned_datetime`.
+- The shell installer and README pin the same release tag. Update both
+  for a new release. Upload `install.sh` and a `room-OS-ARCH` binary with
+  a matching `.sha256` file for each supported target.

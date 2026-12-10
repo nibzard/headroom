@@ -1,0 +1,33 @@
+# ADR: One CLI for subscription usage across AI coding tools
+
+## Status
+Accepted
+
+## Context
+z.ai, Claude Code, Codex, and Antigravity each have their own usage view.
+None of them shows the others, and only some have a non-interactive
+command. Agents also need usage data in a stable, parseable form.
+
+## Decision
+- One Rust binary with three dependencies (ureq, serde_json, jiff).
+- Use each tool's own interface where one exists: `codex app-server`
+  (account/rateLimits/read) and `agy usage --json`. Use HTTP APIs for
+  z.ai (monitor API) and Claude Code (the /usage endpoint).
+- Read credentials only. Never write or refresh them.
+- Normalize every quota window to used_percent, remaining_percent,
+  reset_at, and reset_in_seconds. Render text from the same JSON.
+- Query providers in parallel. A failing provider reports its own error;
+  the run is "partial" (exit 8).
+
+## Alternatives Considered
+- **Read ~/.codex/auth.json and call the ChatGPT API**: works, but uses
+  private tokens directly — Rejected in favor of the app-server.
+- **Parse Codex session logs for rate_limits**: offline, but stale —
+  Rejected as the primary source.
+- **chrono or time crates**: jiff gives IANA zones and DST with less
+  setup — Chose jiff.
+
+## Consequences
+- The Claude endpoint is internal and rate limited, so it needs a cache
+  (60 s fresh, 6 h stale fallback on 429) and may break without notice.
+- Codex adds 1-2 s per run for the app-server start.

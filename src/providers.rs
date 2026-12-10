@@ -170,6 +170,7 @@ fn zai(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
         limits,
         notes: vec![],
         details,
+        cache: None,
     })
 }
 
@@ -300,7 +301,7 @@ fn claude(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
         ("anthropic-beta", "oauth-2025-04-20"),
         ("User-Agent", ua.as_str()),
     ];
-    let (v, cache_note) = claude_usage(ctx, m, &headers, relogin)?;
+    let (v, cache) = claude_usage(ctx, m, &headers, relogin)?;
 
     let windows = [
         ("five_hour", "session_5h", "Session (5h)", "5h"),
@@ -323,7 +324,15 @@ fn claude(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
         })
         .collect();
 
-    let mut notes: Vec<String> = cache_note.into_iter().collect();
+    let mut notes = Vec::new();
+    if let Some(cache) = &cache {
+        let age = age_text(cache.age_seconds);
+        notes.push(if cache.stale {
+            format!("rate limited; showing data from {age} ago")
+        } else {
+            format!("cached {age} ago")
+        });
+    }
     let extra = &v["extra_usage"];
     if extra["is_enabled"].as_bool() == Some(true) {
         notes.push(match extra["utilization"].as_f64() {
@@ -336,6 +345,7 @@ fn claude(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
         limits,
         notes,
         details: None,
+        cache,
     })
 }
 
@@ -379,19 +389,19 @@ fn age_text(secs: i64) -> String {
 }
 
 /// Fetch the Claude usage JSON, using the cache as described above.
-/// Returns the body and a note when the data comes from the cache.
+/// Returns the body and its cache status.
 fn claude_usage(
     ctx: &Ctx,
     m: &mut Metrics,
     headers: &[(&str, &str)],
     relogin: &str,
-) -> Result<(Value, Option<String>), Fail> {
+) -> Result<(Value, Option<CacheInfo>), Fail> {
     const CACHE: &str = "claude-usage.json";
     let now = ctx.now.as_second();
     let cached = read_cache(CACHE, now);
     if let Some((body, age)) = &cached
         && *age < CLAUDE_CACHE_FRESH_SECS {
-            return Ok((body.clone(), Some(format!("cached {} ago", age_text(*age)))));
+        return Ok((body.clone(), Some(CacheInfo { age_seconds: *age, stale: false })));
         }
 
     let agent = http_agent(ctx.timeout_ms);
@@ -420,7 +430,7 @@ fn claude_usage(
         Err(e) if e.code == "api.rate_limited" => match cached {
             Some((body, age)) if age < CLAUDE_CACHE_STALE_SECS => Ok((
                 body,
-                Some(format!("rate limited; showing data from {} ago", age_text(age))),
+                Some(CacheInfo { age_seconds: age, stale: true }),
             )),
             _ => Err(Fail {
                 hint: "the Claude usage API is rate limited; wait a few minutes and retry".into(),
@@ -571,6 +581,7 @@ fn codex(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
         limits,
         notes,
         details: None,
+        cache: None,
     })
 }
 
@@ -632,5 +643,6 @@ fn agy(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
         limits,
         notes: vec![],
         details: None,
+        cache: None,
     })
 }

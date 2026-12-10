@@ -197,6 +197,7 @@ impl Limit {
             "reset_in_seconds": self.reset_at.map(|ts| (ts.as_second() - ctx.now.as_second()).max(0)),
             "group": self.group,
             "active": self.used_percent > 0.0,
+            "exhausted": self.used_percent >= EXHAUSTED_PERCENT,
             "blocked_by": self.blocked_by,
         });
         if !self.breakdown.is_empty() {
@@ -217,6 +218,12 @@ pub struct Report {
     pub limits: Vec<Limit>,
     pub notes: Vec<String>,
     pub details: Option<Value>,
+    pub cache: Option<CacheInfo>,
+}
+
+pub struct CacheInfo {
+    pub age_seconds: i64,
+    pub stale: bool,
 }
 
 // ------------------------------------------------------------------ time

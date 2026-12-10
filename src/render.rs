@@ -1,17 +1,15 @@
 //! Human-readable text output. Renders from the same JSON data that
 //! `--output json` prints, so both views always agree.
 //!
-//! The layout adapts to the terminal width. At `WIDE` columns and above,
-//! each limit takes one line. Below that, each limit takes two lines: the
-//! label and bar, then the details. Lines drop low-priority parts instead
-//! of wrapping.
+//! Status rows keep reset times visible on narrow terminals and add detail
+//! when there is room.
 
 use crate::common::{arr, f, Fail};
 use jiff::tz::TimeZone;
-use jiff::Timestamp;
+use jiff::{Timestamp, ZonedDateTime};
 use serde_json::Value;
 
-/// At this width and above, each limit fits on one line.
+/// At this width and above, the full view can include bars.
 const WIDE: usize = 100;
 const MIN_WIDTH: usize = 30;
 
@@ -56,9 +54,9 @@ impl Style {
         self.paint("32", s)
     }
     fn level(&self, pct: f64, s: &str) -> String {
-        if pct >= 85.0 {
+        if pct <= 15.0 {
             self.red(s)
-        } else if pct >= 60.0 {
+        } else if pct <= 40.0 {
             self.yellow(s)
         } else {
             self.green(s)
@@ -302,11 +300,6 @@ fn local(v: &Value, tz: &TimeZone, fmt: &str) -> String {
         .unwrap_or_default()
 }
 
-/// "17:00" within a day, "Sun 13 Dec 21:25" after that.
-fn short_time(v: &Value, secs: i64, tz: &TimeZone) -> String {
-    local(v, tz, if secs < 86_400 { "%H:%M" } else { "%a %d %b %H:%M" })
-}
-
 fn print_wrapped(
     o: &mut Vec<String>,
     text: &str,
@@ -323,231 +316,196 @@ fn print_wrapped(
 
 // -------------------------------------------------------------- status
 
-/// The full status view, one line per entry. Two lines per limit below
-/// `WIDE` columns.
-pub fn render_status(st: &Style, d: &Value, tz: &TimeZone) -> Vec<String> {
-    let mut lines = vec![];
-    let o = &mut lines;
+pub fn render_status(st: &Style, d: &Value, tz: &TimeZone, short: bool) -> Vec<String> {
+    let now = parse_ts(&d["now"]).unwrap_or_else(Timestamp::now);
+    let now = now.to_zoned_datetime(tz.clone());
     let full = format!(
         "· {} · {}",
-        local(&d["now"], tz, "%Y-%m-%d %H:%M %Z"),
+        now.strftime("%Y-%m-%d %H:%M %Z"),
         d["timezone"]["name"].as_str().unwrap_or("?")
     );
-    // Drop detail from the header until it fits.
-    let meta = [
-        full,
-        format!("· {}", local(&d["now"], tz, "%a %d %b %H:%M %Z")),
-        format!("· {}", local(&d["now"], tz, "%H:%M %Z")),
-    ]
-    .into_iter()
-    .find(|m| 10 + m.chars().count() <= st.width)
-    .unwrap_or_default();
-    o.push(format!("{}  {}", st.bold("AI usage"), st.dim(&meta)));
+    let compact = format!("· {}", now.strftime("%H:%M %Z"));
+    let dated = format!("· {}", now.strftime("%a %d %b %H:%M %Z"));
+    let meta = if short {
+        &compact
+    } else {
+        [&full, &dated, &compact]
+            .into_iter()
+            .find(|m| 10 + cells(m) <= st.width)
+            .unwrap_or(&compact)
+    };
+    let mut lines = vec![format!("{}  {}", st.bold("AI usage"), st.dim(meta))];
 
-    // One label column for all providers, so the bars line up.
-    let longest = arr(&d["providers"])
+    let lw = arr(&d["providers"])
         .flat_map(|p| arr(&p["limits"]))
-        .map(|l| l["label"].as_str().unwrap_or("").chars().count())
+        .map(|l| cells(&limit_label(l)))
         .max()
-        .unwrap_or(10);
-    let cap = if st.wide() { 24 } else { (st.width * 2 / 5).max(12) };
-    let lw = longest.min(cap);
+        .unwrap_or(0)
+        .min(24);
 
     for p in arr(&d["providers"]) {
+        if !short {
+            lines.push(String::new());
+        }
         let name = p["name"].as_str().unwrap_or("?");
-        o.push(String::new());
         match p["status"].as_str() {
             Some("skipped") => {
-                let text = format!("skipped: {}", p["skip_reason"].as_str().unwrap_or(""));
-                let first = format!("{}  ", st.dim(name));
-                let rest = " ".repeat(2);
-                for (i, line) in wrap(&text, st.width - cells(&first), "", "").iter().enumerate() {
-                    o.push(format!("{}{}", if i == 0 { &first } else { &rest }, st.dim(line)));
-                }
+                let reason = p["skip_reason"].as_str().unwrap_or("");
+                let text = if short {
+                    format!("{name} · skipped")
+                } else {
+                    format!("{name} · skipped ({reason})")
+                };
+                print_wrapped(&mut lines, &text, st.width, "", "  ", |s| st.dim(s));
             }
             Some("error") => {
                 let e = &p["error"];
-                o.push(format!(
-                    "{}  {}",
-                    st.bold(name),
-                    st.red(&format!("✗ {}", e["code"].as_str().unwrap_or("error")))
-                ));
-                print_wrapped(o, e["message"].as_str().unwrap_or(""), st.width - 2, "  ", "  ", |s| {
-                    s.to_string()
-                });
-                let first = format!("  {} ", st.dim("hint:"));
-                for line in wrap(e["hint"].as_str().unwrap_or(""), st.width, &first, "        ") {
-                    o.push(line.to_string());
+                let code = e["code"].as_str().unwrap_or("error");
+                let heading = format!("{name} · {code}");
+                print_wrapped(&mut lines, &heading, st.width, "", "  ", |s| st.red(s));
+                if !short {
+                    let message = e["message"].as_str().unwrap_or("");
+                    print_wrapped(&mut lines, message, st.width - 2, "  ", "  ", str::to_string);
+                    let first = format!("  {} ", st.dim("hint:"));
+                    lines.extend(wrap(e["hint"].as_str().unwrap_or(""), st.width, &first, "        "));
                 }
             }
-            _ => render_provider(o, st, p, tz, lw),
+            _ => {
+                let mut heading = st.bold(&st.cyan(name));
+                if let Some(plan) = p["plan"].as_str() {
+                    heading.push_str(&format!(" · {}", st.dim(&plan.to_uppercase())));
+                }
+                lines.push(heading);
+                let limits: Vec<_> = arr(&p["limits"]).collect();
+                for l in &limits {
+                    render_limit(&mut lines, st, l, &limits, &now, lw, short);
+                }
+                for n in arr(&p["notes"]).filter_map(Value::as_str) {
+                    print_wrapped(&mut lines, n, st.width - 4, "  · ", "    ", |s| st.dim(s));
+                }
+                if let Some(details) = p.get("details").filter(|d| !d.is_null()) {
+                    render_zai_details(&mut lines, st, details, tz);
+                }
+            }
         }
     }
-    o.push(String::new());
     lines
 }
 
-/// The short status view: one line per limit, no blank lines, and no
-/// notes. For short terminals, such as a phone with the keyboard open.
-pub fn render_status_short(st: &Style, d: &Value, tz: &TimeZone) -> Vec<String> {
-    let mut o = vec![format!(
-        "{}  {}",
-        st.bold("AI usage"),
-        st.dim(&format!("· {}", local(&d["now"], tz, "%H:%M %Z")))
-    )];
-    let longest = arr(&d["providers"])
-        .flat_map(|p| arr(&p["limits"]))
-        .map(|l| l["label"].as_str().unwrap_or("").chars().count())
-        .max()
-        .unwrap_or(10);
-    let cap = if st.wide() { 24 } else { (st.width * 2 / 5).max(12) };
-    let lw = longest.min(cap);
-    // "  label bar 100% left  not started": 2 + lw + 1 + (bar + 1) + 9 + 2 + 11.
-    let bar_w = st.width.saturating_sub(lw + 26).min(12);
-    let bar_w = if bar_w >= 3 { bar_w } else { 0 };
-
-    for p in arr(&d["providers"]) {
-        let name = p["name"].as_str().unwrap_or("?");
-        match p["status"].as_str() {
-            Some("skipped") => o.push(st.dim(&format!("{name} · skipped"))),
-            Some("error") => o.push(format!(
-                "{}  {}",
-                st.bold(name),
-                st.red(&format!("✗ {}", p["error"]["code"].as_str().unwrap_or("error")))
-            )),
-            _ => {
-                let plan = p["plan"].as_str().map(|s| s.to_uppercase()).unwrap_or_default();
-                o.push(format!("{}  {}", st.bold(&st.cyan(name)), st.dim(&plan)));
-                let limits: Vec<&Value> = arr(&p["limits"]).collect();
-                for l in &limits {
-                    let used = f(&l["used_percent"]);
-                    let left = f(&l["remaining_percent"]);
-                    let blocker = l["blocked_by"]
-                        .as_str()
-                        .and_then(|k| limits.iter().find(|x| x["kind"].as_str() == Some(k)));
-                    let (amount, when) = match blocker {
-                        Some(b) => (
-                            st.red(&format!("{:>9}", "blocked")),
-                            b["reset_in_seconds"].as_i64().map(fmt_duration).unwrap_or_default(),
-                        ),
-                        None => (
-                            st.level(used, &format!("{left:>3.0}% left")),
-                            if l["active"].as_bool() == Some(false) {
-                                "not started".to_string()
-                            } else {
-                                l["reset_in_seconds"].as_i64().map(fmt_duration).unwrap_or_default()
-                            },
-                        ),
-                    };
-                    let bar = if bar_w > 0 {
-                        format!("{} ", bar(st, used, bar_w))
-                    } else {
-                        String::new()
-                    };
-                    let label = truncate(l["label"].as_str().unwrap_or("?"), lw);
-                    // Drop the bar first, then the timing, until the line fits.
-                    let when = st.dim(&when);
-                    let line = [
-                        format!("  {label:<lw$} {bar}{amount}  {when}"),
-                        format!("  {label:<lw$} {amount}  {when}"),
-                    ]
-                    .into_iter()
-                    .find(|l| cells(l) <= st.width)
-                    .unwrap_or_else(|| format!("  {label:<lw$} {amount}"));
-                    o.push(line);
-                }
-            }
-        }
+fn limit_label(l: &Value) -> String {
+    let label = l["label"].as_str().unwrap_or("?");
+    let window = l["window"].as_str().unwrap_or("");
+    let title = match window {
+        "weekly" => "Weekly",
+        "monthly" => "Monthly",
+        _ => window,
+    };
+    match l["kind"].as_str() {
+        Some("session_5h") => "5h".into(),
+        Some("weekly") if label == "Weekly (all models)" => "Weekly".into(),
+        _ => match label.strip_suffix(&format!(" ({window})")) {
+            Some(group) => format!("{group} {title}"),
+            None => label.into(),
+        },
     }
-    o
 }
 
-fn render_provider(o: &mut Vec<String>, st: &Style, p: &Value, tz: &TimeZone, lw: usize) {
-    let plan = p["plan"].as_str().map(|s| s.to_uppercase()).unwrap_or_default();
-    o.push(format!(
-        "{}  {}",
-        st.bold(&st.cyan(p["name"].as_str().unwrap_or("?"))),
-        st.dim(&plan)
-    ));
-    let limits: Vec<&Value> = arr(&p["limits"]).collect();
-    for l in &limits {
-        render_limit(o, st, l, &limits, tz, lw);
-    }
-    for n in arr(&p["notes"]) {
-        print_wrapped(o, n.as_str().unwrap_or(""), st.width - 4, "  · ", "    ", |s| st.dim(s));
-    }
-    if let Some(d) = p.get("details").filter(|d| !d.is_null()) {
-        render_zai_details(o, st, d, tz);
+fn reset_text(limit: &Value, now: &ZonedDateTime, blocked: bool) -> String {
+    let Some(reset) = parse_ts(&limit["reset_at"]) else {
+        return "reset unknown".into();
+    };
+    let reset = reset.to_zoned_datetime(now.time_zone().clone());
+    let when = if reset.date() == now.date() {
+        format!("today {}", reset.strftime("%H:%M"))
+    } else if reset.date().duration_since(now.date()).as_secs().abs() < 7 * 86_400 {
+        reset.strftime("%a %H:%M").to_string()
+    } else {
+        reset.strftime("%d %b %H:%M").to_string()
+    };
+    if reset.timestamp() <= now.timestamp() {
+        format!("reset was {when}")
+    } else if blocked {
+        format!("until {when}")
+    } else {
+        format!("resets {when}")
     }
 }
 
 fn render_limit(
-    o: &mut Vec<String>,
+    lines: &mut Vec<String>,
     st: &Style,
     l: &Value,
     all: &[&Value],
-    tz: &TimeZone,
+    now: &ZonedDateTime,
     lw: usize,
+    short: bool,
 ) {
-    let used = f(&l["used_percent"]);
-    let left = f(&l["remaining_percent"]);
-    let label = truncate(l["label"].as_str().unwrap_or("?"), lw);
-    // "  label bar 100%": 2 + lw + 1 + bar + 1 + 4.
-    let bar_w = if st.wide() {
-        20
-    } else {
-        st.width.saturating_sub(lw + 8).clamp(6, 30)
-    };
-    let head = format!(
-        "  {label:<lw$} {} {}",
-        bar(st, used, bar_w),
-        st.level(used, &format!("{used:>3.0}%"))
-    );
-
+    let label = limit_label(l);
     let blocker = l["blocked_by"]
         .as_str()
-        .and_then(|k| all.iter().find(|x| x["kind"].as_str() == Some(k)));
-    let mut parts = vec![];
-    if let Some(b) = blocker {
-        // What is "left" here cannot be used, so say why instead.
-        let window = b["window"].as_str().unwrap_or("other");
-        parts.push(part(9, "", st.red(&format!("blocked by {window}"))));
-        if let Some(secs) = b["reset_in_seconds"].as_i64() {
-            parts.push(part(8, " ", st.dim(&format!("until {}", short_time(&b["reset_at"], secs, tz)))));
-        }
+        .and_then(|kind| all.iter().find(|other| other["kind"].as_str() == Some(kind)));
+    let left = f(&l["remaining_percent"]);
+    let exhausted = l["exhausted"].as_bool() == Some(true);
+    let idle = l["active"].as_bool() == Some(false);
+    let (amount, timing) = if exhausted {
+        (st.red("Exhausted"), reset_text(l, now, false))
+    } else if let Some(b) = blocker {
+        let window = b["window"].as_str().unwrap_or("other limit");
+        (st.red(&format!("Blocked by {window}")), reset_text(b, now, true))
     } else {
-        parts.push(part(9, "", st.bold(&format!("{left:.0}% left"))));
-        if l["active"].as_bool() == Some(false) {
-            // Nothing used yet: any reset time is only "now + window".
-            parts.push(part(7, " · ", st.dim("not started")));
-        } else if let Some(secs) = l["reset_in_seconds"].as_i64() {
-            parts.push(part(7, " · ", st.dim(&format!("resets in {}", fmt_duration(secs)))));
-            parts.push(part(3, " ", st.dim(&format!("({})", short_time(&l["reset_at"], secs, tz)))));
-        }
-    }
-    if !l["used"].is_null() && !l["limit"].is_null() {
-        parts.push(part(4, " · ", st.dim(&format!("{}/{}", f(&l["used"]), f(&l["limit"])))));
-    }
+        let precision = usize::from(left > 0.0 && left <= 0.5);
+        (
+            st.level(left, &format!("{left:.precision$}% left")),
+            if idle { "window idle".into() } else { reset_text(l, now, false) },
+        )
+    };
+    let required = format!("{amount}  {}", st.dim(&timing));
 
-    let breakdown: Vec<String> = arr(&l["breakdown"])
-        .map(|b| format!("{} {}", b["name"].as_str().unwrap_or("?"), f(&b["used"])))
-        .collect();
-    if st.wide() {
-        let room = st.width.saturating_sub(cells(&head) + 2);
-        o.push(format!("{head}  {}", fit(parts, room)));
-        if !breakdown.is_empty() {
-            let indent = lw + 3;
-            o.push(format!(
-                "{}{}",
-                " ".repeat(indent),
-                st.dim(&truncate(&breakdown.join(" · "), st.width - indent))
+    let mut optional = Vec::new();
+    if !short {
+        if !exhausted && blocker.is_none() && st.wide() {
+            optional.push(part(1, "  ", bar(st, left, 12)));
+        }
+        if !l["used"].is_null() && !l["limit"].is_null() {
+            optional.push(part(
+                3,
+                "  ",
+                st.dim(&format!("{}/{}", f(&l["used"]), f(&l["limit"]))),
             ));
         }
+        let reset = if exhausted { l } else { blocker.copied().unwrap_or(l) };
+        if (!idle || blocker.is_some())
+            && let Some(secs) = reset["reset_in_seconds"].as_i64().filter(|&s| s > 0)
+        {
+            optional.push(part(2, "  ", st.dim(&format!("in {}", fmt_duration(secs)))));
+        }
+    }
+
+    let aligned = format!("  {label:<lw$}  ");
+    let compact = format!("  {label}  ");
+    let prefix = [aligned, compact]
+        .into_iter()
+        .find(|start| cells(start) + cells(&required) <= st.width)
+        .unwrap_or_else(|| {
+            print_wrapped(lines, &label, st.width - 2, "  ", "  ", str::to_string);
+            "    ".into()
+        });
+    let room = st.width - cells(&prefix);
+    if cells(&required) <= room {
+        let mut parts = vec![part(4, "", required)];
+        parts.extend(optional);
+        lines.push(format!("{prefix}{}", fit(parts, room)));
     } else {
-        o.push(head.to_string());
-        o.push(format!("    {}", fit(parts, st.width - 4)));
+        lines.push(format!("{prefix}{amount}"));
+        print_wrapped(lines, &timing, st.width - 4, "    ", "    ", |s| st.dim(s));
+    }
+    if !short {
+        let breakdown = arr(&l["breakdown"])
+            .map(|b| format!("{} {}", b["name"].as_str().unwrap_or(""), f(&b["used"])))
+            .collect::<Vec<_>>()
+            .join(" · ");
         if !breakdown.is_empty() {
-            o.push(format!("    {}", st.dim(&truncate(&breakdown.join(" · "), st.width - 4))));
+            print_wrapped(lines, &breakdown, st.width - 4, "    ", "    ", |s| st.dim(s));
         }
     }
 }
@@ -815,8 +773,57 @@ pub fn reflow_help(text: &str, width: usize) -> String {
     out.join("\n")
 }
 
-pub fn render_warning(st: &Style, message: &str) {
-    for line in wrap(message, st.width, &format!("{} ", st.yellow("warning:")), "  ") {
-        eprintln!("{line}");
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::{Ctx, Limit, mark_blocked};
+    use serde_json::json;
+
+    #[test]
+    fn status_keeps_blockers_resets_and_freshness_at_narrow_widths() {
+        let tz = TimeZone::get("Europe/Zagreb").unwrap();
+        let ctx = Ctx {
+            tz: tz.clone(),
+            now: "2026-12-10T23:59:00+01:00".parse().unwrap(),
+            timeout_ms: 100,
+            max_retries: 0,
+            details: false,
+            hours: 24,
+        };
+        let reset = |time: &str| Some(time.parse::<Timestamp>().unwrap());
+        let mut limits = [
+            Limit::new("gemini_weekly", "Gemini (weekly)", "weekly", 100.0,
+                reset("2026-12-13T21:25:00+01:00")).in_group("Gemini"),
+            Limit::new("gemini_5h", "Gemini (5h)", "5h", 0.0,
+                reset("2026-12-11T04:59:00+01:00")).in_group("Gemini"),
+            Limit::new("session_5h", "Session (5h)", "5h", 24.0,
+                reset("2026-12-11T00:01:00+01:00")),
+            Limit::new("weekly", "Weekly", "weekly", 0.0,
+                reset("2026-12-17T23:59:00+01:00")),
+        ];
+        mark_blocked(&mut limits);
+        let data = json!({
+            "now": "2026-12-10T23:59:00+01:00",
+            "providers": [{
+                "name": "Fixture",
+                "status": "ok",
+                "notes": ["cached 25s ago"],
+                "limits": limits.iter().map(|limit| limit.to_json(&ctx)).collect::<Vec<_>>(),
+            }],
+        });
+        for width in [30, 49, 100] {
+            for short in [false, true] {
+                let lines = render_status(&Style::new(true, width), &data, &tz, short);
+                assert!(lines.iter().all(|line| cells(line) <= width), "{lines:?}");
+                let output = lines.join("\n");
+                for expected in [
+                    "Exhausted", "Blocked by weekly", "until Sun 21:25",
+                    "76% left", "resets Fri 00:01", "window idle", "cached 25s ago",
+                ] {
+                    assert!(output.contains(expected), "{expected} missing from {output}");
+                }
+                assert!(!output.contains("04:59"));
+            }
+        }
     }
 }

@@ -32,10 +32,12 @@ status and help findings from the sample terminal output.
   `rex capture -b ID --unwrap` and measure line lengths.
 - The MacBook runs only the Rex app (a client). There is no Rex server on
   it to reach over Tailscale.
-- Short view: `room` renders the full view into lines first, and switches
-  to one line per limit when the lines (plus warnings and the prompt) do
-  not fit `LINES` or the terminal rows.
-- `{:>4.0}` pads the number itself to 4 cells; "% left" then makes 10.
+- Compact and full status use the same quota rows. Both keep blockers,
+  reset times, and cache notes. Automatic layout switches to compact
+  when the full view and prompt exceed the terminal height.
+- JSON schema version 2 adds `limits[].exhausted` and an optional provider
+  `cache` object with age and stale status. Agents can pass `--json` on
+  any terminal and read successful providers from a partial response.
 - Never write credential files. On an expired Claude token, ask the user
   to run `claude` to refresh it.
 - Rust ignores SIGPIPE, so `println!` panics on `| head`. `main` restores

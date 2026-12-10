@@ -21,78 +21,39 @@ const SCHEMA_VERSION: &str = "2";
 const NEAR_LIMIT_PERCENT: f64 = 90.0;
 
 const HELP: &str = "\
-room (headroom): show subscription usage and what is left for z.ai,
-Claude Code, Codex, and Antigravity (agy).
+room shows AI quota left and when it resets.
 
 Usage:
-  room [status] [OPTIONS]   show usage of all providers (default)
-  room doctor [OPTIONS]     check config, time zone, and each provider
-  room set-tz NAME          save a time zone; NAME=system clears it
+  room [status] [OPTIONS]
+  room doctor [OPTIONS]
+  room set-tz NAME
+
+Examples:
+  room                  Show configured providers
+  room -p claude,codex  Show two providers
+  room --json           Get data for an agent
+  room doctor           Check provider setup
 
 Options:
-  -p, --provider LIST  providers to show, comma-separated: zai,claude,codex,agy
-                       (default: all; providers that are not set up are skipped)
-  -s, --short          one line per limit (default when the full view is
-                       taller than the terminal)
-      --full           always use the full view
-  -d, --details        add z.ai model and tool usage for the --hours window
-                       (implies --full)
-  -H, --hours N        window for --details in hours, 1-744 (default 24)
-      --tz NAME        IANA time zone for this run, for example Europe/Zagreb
-  -o, --output FORMAT  text or json (default: text on a TTY, json otherwise)
-      --json           same as --output json
-      --timeout-ms N   timeout for each request or subprocess (default 15000)
-      --max-retries N  HTTP retries for retryable errors, 0-10 (default 2)
-      --width N        text width in columns (default: COLUMNS, then the
-                       terminal width, then 80); under 100, each limit
-                       takes two lines
-      --no-color       disable ANSI colors (NO_COLOR also works)
-  -V, --version        print the version
-  -h, --help           print this help
+  -p, --provider LIST   zai,claude,codex,agy
+  -s, --short           Compact text
+      --full            Detailed text
+  -d, --details         z.ai usage breakdown
+  -H, --hours N         Breakdown window (24h)
+      --tz NAME         Time zone for this run
+  -o, --output FORMAT   text or json
+      --json            Always use JSON
+      --timeout-ms N    Per request (15000)
+      --max-retries N   HTTP retries (2)
+      --width N         Text width
+      --no-color        Disable colors
+  -V, --version         Show version
+  -h, --help            Show help
 
-Providers and their sources (read-only; credential files are never written):
-  zai     z.ai monitor API with ZAI_API_KEY
-  claude  Claude Code login (~/.claude/.credentials.json) and the usage API
-          behind /usage. Expired token: run `claude` once to refresh it.
-  codex   `codex app-server`, method account/rateLimits/read
-  agy     `agy usage --json`
-
-Environment:
-  ZAI_API_KEY         z.ai API key
-  HEADROOM_TZ         time zone; overrides the config file
-  HEADROOM_OUTPUT     default output format (text or json)
-  HEADROOM_PROVIDERS  default provider list; overrides the config file
-
-Config file: $XDG_CONFIG_HOME/headroom/config (default
-~/.config/headroom/config), with lines of `key = value`:
-  tz = Europe/Zagreb
-  providers = claude,codex
-Order: flag, then environment, then config file, then default.
-
-JSON output (schema_version \"2\"): one object on stdout, also on error.
-  envelope  schema_version, command, status (ok, partial, or error),
-            data, errors[], warnings[], metrics{duration_ms,
-            http_requests, retries, subprocesses}
-  error     class, code, message, retryable, hint, provider?
-  warning   code, message, provider?
-  status    data.timezone{name, source}, data.now, data.providers[]
-  provider  id, name, status (ok, error, or skipped), plan, limits[],
-            notes[], skip_reason, error, duration_ms, details?
-  limit     kind, label, window, used_percent, remaining_percent, used,
-            limit, remaining, reset_at, reset_in_seconds, group,
-            active, blocked_by, breakdown?
-  details   z.ai with --details: window, models{calls, tokens,
-            by_model[], hourly[]}, tools{calls, by_tool[]}
-  doctor    data.checks[{name, ok, detail}]; ok is null when skipped
-Times are RFC 3339 in the display time zone. null means not reported.
-active is false when nothing is used yet: the window has not started,
-and reset_at may only be an estimate. blocked_by names a used-up limit
-in the same group, for example a weekly limit that blocks the 5h limit.
-
-Exit codes: 0 ok, 1 internal, 2 input, 3 auth, 4 network, 5 api, 6 io,
-7 setup, 8 partial (some providers worked, some failed).
-Retryable: network.*, except network.request; api.rate_limited,
-api.server_error, api.bad_response.";
+Text in a terminal, JSON when piped by default.
+room set-tz system clears a saved time zone.
+Setup and JSON reference:
+  https://github.com/nibzard/headroom";
 
 // ------------------------------------------------------------- arguments
 
@@ -502,6 +463,12 @@ fn run_status(args: &Args, m: &mut Metrics) -> Result<Outcome, Fail> {
                 p["plan"] = json!(rep.plan);
                 p["limits"] = rep.limits.iter().map(|l| l.to_json(&ctx)).collect();
                 p["notes"] = json!(rep.notes);
+                if let Some(cache) = rep.cache {
+                    p["cache"] = json!({
+                        "age_seconds": cache.age_seconds,
+                        "stale": cache.stale,
+                    });
+                }
                 if let Some(d) = rep.details {
                     p["details"] = d;
                 }
@@ -726,15 +693,18 @@ fn main() {
             let st = Style::new(color, width.unwrap_or_else(render::terminal_width));
             match (command, &data, &tz) {
                 ("status", Some(d), Some(tz)) => {
-                    let full = render::render_status(&st, d, tz);
-                    // Warnings and the next prompt also take a row each.
-                    let short = match layout {
-                        Layout::Short => true,
-                        Layout::Full => false,
-                        Layout::Auto => render::terminal_rows()
-                            .is_some_and(|rows| full.len() + warnings.len() + 1 > rows),
+                    let lines = if layout == Layout::Short {
+                        render::render_status(&st, d, tz, true)
+                    } else {
+                        let full = render::render_status(&st, d, tz, false);
+                        if layout == Layout::Auto
+                            && render::terminal_rows().is_some_and(|rows| full.len() + 1 > rows)
+                        {
+                            render::render_status(&st, d, tz, true)
+                        } else {
+                            full
+                        }
                     };
-                    let lines = if short { render::render_status_short(&st, d, tz) } else { full };
                     for line in lines {
                         println!("{line}");
                     }
@@ -758,9 +728,6 @@ fn main() {
                 for e in &errors {
                     render::render_error(&st, e);
                 }
-            }
-            for w in &warnings {
-                render::render_warning(&st, w["message"].as_str().unwrap_or(""));
             }
         }
     }

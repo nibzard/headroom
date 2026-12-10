@@ -1,6 +1,6 @@
 # headroom
 
-See what is left of your AI coding subscriptions in one view: z.ai (GLM
+The command is `room`. See what is left of your AI coding subscriptions in one view: z.ai (GLM
 coding plan), Claude Code, Codex, and Antigravity (`agy`).
 
 ```
@@ -19,8 +19,20 @@ Codex  PLUS
   Weekly                   ░░░░░░░░░░░░░░░░░░░░   0%  100% left  resets in 7d 0h (Thu 17 Dec 15:35)
 
 Antigravity
-  Gemini (weekly)          ████████████████████ 100%    0% left  resets in 3d 5h (Sun 13 Dec 21:25)
-  Claude and GPT (weekly)  █░░░░░░░░░░░░░░░░░░░   6%   94% left  resets in 6d 17h (Thu 17 Dec 09:04)
+  Gemini (weekly)     ████████████████████ 100%  0% left · resets in 3d 5h (Sun 13 Dec 21:25)
+  Gemini (5h)         ░░░░░░░░░░░░░░░░░░░░   0%  blocked by weekly until Sun 13 Dec 21:25
+  Claude/GPT (weekly) █░░░░░░░░░░░░░░░░░░░   6%  94% left · resets in 6d 17h (Thu 17 Dec 09:04)
+  Claude/GPT (5h)     ░░░░░░░░░░░░░░░░░░░░   0%  100% left · not started
+```
+
+On a narrow terminal, such as a phone, each limit takes two lines:
+
+```
+Claude Code  PRO
+  Session (5h)        ████░░░░░░░░░░░░░░░░░░  16%
+    84% left · resets in 1h 57m (17:59)
+  Weekly (all models) ██████████░░░░░░░░░░░░  47%
+    53% left · resets in 19h 57m (11:59)
 ```
 
 ## Install
@@ -31,22 +43,39 @@ You need a current stable Rust toolchain.
 cargo install --git https://github.com/nibzard/headroom
 ```
 
+This installs the `room` binary.
+
 ## Use
 
 ```sh
-headroom                    # all providers that are set up
-headroom -p claude,codex    # only some providers
-headroom -d                 # add z.ai model and tool usage (last 24 h)
-headroom --json             # JSON for scripts and agents
-headroom doctor             # check config and each provider
-headroom set-tz Europe/Zagreb
+room                    # all providers that are set up
+room -p claude,codex    # only some providers
+room -d                 # add z.ai model and tool usage (last 24 h)
+room --json             # JSON for scripts and agents
+room doctor             # check config and each provider
+room set-tz Europe/Zagreb
 ```
 
-Run `headroom --help` for all options, the JSON schema, and the exit codes.
+Run `room --help` for all options, the JSON schema, and the exit codes.
+
+### Reading the output
+
+- **not started**: nothing is used in this window yet, so no reset time
+  applies. Some providers report a rolling "now + 5h" time here.
+- **blocked by weekly until …**: a limit in the same group is used up. For
+  example, an empty Gemini weekly quota also blocks the Gemini 5h quota,
+  even though the 5h quota shows 0% used.
+
+### Terminal width
+
+Text output fits the terminal width. `room` uses `--width`, then
+`COLUMNS`, then the size of the terminal, then 80 columns. At 100 columns
+or more, each limit takes one line. Below that, each limit takes two lines,
+and less important details drop out first.
 
 ## Providers
 
-`headroom` only reads data. It never writes or refreshes credential files.
+`room` only reads data. It never writes or refreshes credential files.
 
 | Provider | Source | Needs |
 |---|---|---|
@@ -56,12 +85,12 @@ Run `headroom --help` for all options, the JSON schema, and the exit codes.
 | `agy` | `agy usage --json` | `agy` on `PATH`, signed in |
 
 Providers that are not set up are skipped. If you name a provider with
-`-p` and it is not set up, `headroom` reports an error.
+`-p` and it is not set up, `room` reports an error.
 
 Notes:
 
 - The Claude endpoint is internal to Claude Code and may change. It has a
-  strict rate limit, so `headroom` caches the response for 60 seconds in
+  strict rate limit, so `room` caches the response for 60 seconds in
   `~/.cache/headroom/`. On HTTP 429, it shows cached data up to 6 hours
   old, with a note.
 - If the Claude token has expired, run `claude` once to refresh it.
@@ -86,13 +115,14 @@ default. By default, times use the system time zone.
 
 ## For agents
 
-When stdout is not a terminal, `headroom` prints one JSON object:
+When stdout is not a terminal, `room` prints one JSON object:
 
 ```json
 {"schema_version":"2","command":"status","status":"ok",
  "data":{"providers":[{"id":"claude","status":"ok","limits":[
    {"kind":"session_5h","used_percent":12.0,"remaining_percent":88.0,
-    "reset_at":"2026-12-10T17:59:59+01:00","reset_in_seconds":8696}]}]},
+    "reset_at":"2026-12-10T17:59:59+01:00","reset_in_seconds":8696,
+    "group":"all","active":true,"blocked_by":null}]}]},
  "errors":[],"warnings":[],"metrics":{"duration_ms":2461}}
 ```
 

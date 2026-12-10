@@ -12,7 +12,18 @@ Source details live in `/notes/2026-12-10-ai-subscription-usage-sources.md`.
 - Codex: use `codex app-server` with `account/rateLimits/read`. Do not
   read `~/.codex/auth.json` directly.
 - Antigravity: `agy usage --json`. An empty or 1970 `reset_time` means
-  "not reported".
+  "not reported". An unused 5h bucket reports a rolling "now + 5h"
+  `reset_time`, so show "not started" when nothing is used.
+- A used-up weekly bucket blocks the 5h bucket of the same group, even
+  though the 5h bucket shows 100% remaining. `mark_blocked` sets
+  `blocked_by` for this case.
+- The binary is `room`; the project, crate, config and cache paths, and
+  `HEADROOM_*` variables keep the name headroom.
+- Terminal width: `--width`, then `COLUMNS`, then `ioctl(TIOCGWINSZ)` on
+  stdout, stderr, or stdin (FFI, no extra crate), then 80. Test layouts
+  with `script -qc "stty cols 49; room" /dev/null`.
+- The Rex terminal reports its size with `rex block call size`. An iPhone
+  client was 49 columns by 45 rows.
 - Never write credential files. On an expired Claude token, ask the user
   to run `claude` to refresh it.
 - Rust ignores SIGPIPE, so `println!` panics on `| head`. `main` restores

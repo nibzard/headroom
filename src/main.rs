@@ -1,4 +1,4 @@
-//! headroom: show subscription usage for z.ai, Claude Code, Codex, and
+//! headroom (command: `room`): show subscription usage for z.ai, Claude Code, Codex, and
 //! Antigravity in one place.
 //!
 //! Designed for both humans (colored text) and agents (a stable JSON
@@ -21,13 +21,13 @@ const SCHEMA_VERSION: &str = "2";
 const NEAR_LIMIT_PERCENT: f64 = 90.0;
 
 const HELP: &str = "\
-headroom: show subscription usage and what is left for z.ai, Claude Code,
-Codex, and Antigravity (agy).
+room (headroom): show subscription usage and what is left for z.ai,
+Claude Code, Codex, and Antigravity (agy).
 
 Usage:
-  headroom [status] [OPTIONS]   show usage of all providers (default)
-  headroom doctor [OPTIONS]     check config, time zone, and each provider
-  headroom set-tz NAME          save a time zone; NAME=system clears it
+  room [status] [OPTIONS]   show usage of all providers (default)
+  room doctor [OPTIONS]     check config, time zone, and each provider
+  room set-tz NAME          save a time zone; NAME=system clears it
 
 Options:
   -p, --provider LIST  providers to show, comma-separated: zai,claude,codex,agy
@@ -39,6 +39,9 @@ Options:
       --json           same as --output json
       --timeout-ms N   timeout for each request or subprocess (default 15000)
       --max-retries N  HTTP retries for retryable errors, 0-10 (default 2)
+      --width N        text width in columns (default: COLUMNS, then the
+                       terminal width, then 80); under 100, each limit
+                       takes two lines
       --no-color       disable ANSI colors (NO_COLOR also works)
   -V, --version        print the version
   -h, --help           print this help
@@ -71,12 +74,16 @@ JSON output (schema_version \"2\"): one object on stdout, also on error.
   status data: timezone{name, source}, now,
     providers[{id, name, status: \"ok\"|\"error\"|\"skipped\", plan,
       limits[{kind, label, window, used_percent, remaining_percent, used,
-              limit, remaining, reset_at, reset_in_seconds, breakdown?}],
+              limit, remaining, reset_at, reset_in_seconds, group, active,
+              blocked_by, breakdown?}],
       notes[], skip_reason, error, duration_ms, details?}]
     details (zai, --details): window, models{calls, tokens, by_model[],
       hourly[]}, tools{calls, by_tool[]}
   doctor data: checks[{name, ok, detail}]  (ok is null when skipped)
   Times are RFC 3339 in the display time zone. null means not reported.
+  active is false when nothing is used yet, so the window has not started
+  and reset_at may only be an estimate. blocked_by names a used-up limit in
+  the same group (for example a weekly limit that blocks the 5h limit).
 
 Exit codes:
   0 ok  1 internal  2 input  3 auth  4 network  5 api  6 io  7 setup
@@ -120,6 +127,7 @@ struct Args {
     details: bool,
     output: Output,
     color: bool,
+    width: Option<usize>,
     timeout_ms: u64,
     max_retries: u32,
 }
@@ -178,6 +186,7 @@ fn parse_args(argv: &[String], output: Output) -> Result<Args, Fail> {
         details: false,
         output,
         color: std::env::var_os("NO_COLOR").is_none(),
+        width: None,
         timeout_ms: 15_000,
         max_retries: 2,
     };
@@ -221,6 +230,7 @@ fn parse_args(argv: &[String], output: Output) -> Result<Args, Fail> {
             "--timeout-ms" => args.timeout_ms = parse_num(flag, &value()?, 100, 600_000)?,
             "--max-retries" => args.max_retries = parse_num(flag, &value()?, 0, 10)?,
             "--no-color" => args.color = false,
+            "--width" => args.width = Some(parse_num(flag, &value()?, 20, 1000)?),
             "--set-tz" => cmd = Some(Cmd::SetTz(value()?)),
             "-h" | "--help" => cmd = Some(Cmd::Help),
             "-V" | "--version" => cmd = Some(Cmd::Version),
@@ -310,7 +320,7 @@ fn load_tz(name: &str, source: &str) -> Result<TimeZone, Fail> {
             "input.unknown_timezone",
             format!("unknown time zone '{name}' (from {source}): {e}"),
             false,
-            "use an IANA name such as Europe/Zagreb; `headroom set-tz system` clears the saved one",
+            "use an IANA name such as Europe/Zagreb; `room set-tz system` clears the saved one",
         )
     })
 }
@@ -465,7 +475,7 @@ fn run_status(args: &Args, m: &mut Metrics) -> Result<Outcome, Fail> {
                             "code": "quota.near_limit",
                             "provider": id,
                             "message": format!(
-                                "{}: {} is at {:.0}% used",
+                                "{} {}: {:.0}% used",
                                 providers::display_name(id), l.label, l.used_percent
                             ),
                         }));
@@ -495,7 +505,7 @@ fn run_status(args: &Args, m: &mut Metrics) -> Result<Outcome, Fail> {
             "setup.no_providers",
             "no provider is set up",
             false,
-            "run `headroom doctor` to see what each provider needs",
+            "run `room doctor` to see what each provider needs",
         ));
     }
 
@@ -620,7 +630,7 @@ fn run_set_tz(name: &str) -> Result<Outcome, Fail> {
 #[cfg(unix)]
 fn reset_sigpipe() {
     // Rust ignores SIGPIPE, so printing to a closed pipe (for example
-    // `headroom | head`) panics. Restore the default: exit quietly.
+    // `room | head`) panics. Restore the default: exit quietly.
     unsafe extern "C" {
         fn signal(signum: i32, handler: usize) -> usize;
     }
@@ -641,8 +651,8 @@ fn main() {
     let mut m = Metrics::default();
     let detected = detect_output(&argv);
 
-    let (command, output, color, result) = match parse_args(&argv, detected) {
-        Err(e) => ("unknown", detected, false, Err(e)),
+    let (command, output, color, width, result) = match parse_args(&argv, detected) {
+        Err(e) => ("unknown", detected, false, None, Err(e)),
         Ok(args) => {
             let result = match &args.cmd {
                 Cmd::Help => {
@@ -654,7 +664,7 @@ fn main() {
                 Cmd::Doctor => run_doctor(&args, &mut m),
                 Cmd::SetTz(name) => run_set_tz(name),
             };
-            (args.cmd.name(), args.output, args.color, result)
+            (args.cmd.name(), args.output, args.color, args.width, result)
         }
     };
 
@@ -693,7 +703,7 @@ fn main() {
             println!("{}", text.unwrap_or_default());
         }
         Output::Text => {
-            let st = Style { color };
+            let st = Style::new(color, width.unwrap_or_else(render::terminal_width));
             match (command, &data, &tz) {
                 ("status", Some(d), Some(tz)) => render::render_status(&st, d, tz),
                 ("doctor", Some(d), _) => render::render_doctor(&st, d, &errors),
@@ -705,7 +715,7 @@ fn main() {
                     None => println!("Cleared the saved time zone. Using the system time zone."),
                 },
                 ("version", Some(d), _) => {
-                    println!("headroom {}", d["version"].as_str().unwrap_or("?"))
+                    println!("room (headroom) {}", d["version"].as_str().unwrap_or("?"))
                 }
                 _ => {}
             }
@@ -716,11 +726,7 @@ fn main() {
                 }
             }
             for w in &warnings {
-                eprintln!(
-                    "{} {}",
-                    st.yellow("warning:"),
-                    w["message"].as_str().unwrap_or("")
-                );
+                render::render_warning(&st, w["message"].as_str().unwrap_or(""));
             }
         }
     }

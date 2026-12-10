@@ -1,6 +1,6 @@
 [package]
 name = "headroom"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "See what is left of your AI coding subscriptions (z.ai, Claude Code, Codex, Antigravity) in one view"
 license = "MIT"
@@ -8,6 +8,10 @@ repository = "https://github.com/nibzard/headroom"
 readme = "README.md"
 keywords = ["cli", "usage", "quota", "claude", "codex"]
 categories = ["command-line-utilities"]
+
+[[bin]]
+name = "room"
+path = "src/main.rs"
 
 [dependencies]
 jiff = "1.1.1"

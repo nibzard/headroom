@@ -67,7 +67,11 @@ pub fn fetch(id: &'static str, ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fai
         "agy" => agy(ctx, m),
         _ => Err(bad_arg(format!("unknown provider '{id}'"))),
     };
-    r.map_err(|e| e.for_provider(id))
+    r.map(|mut rep| {
+        mark_blocked(&mut rep.limits);
+        rep
+    })
+    .map_err(|e| e.for_provider(id))
 }
 
 // ------------------------------------------------------------------ z.ai
@@ -279,8 +283,8 @@ fn claude(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
             "sign in to Claude Code with a Claude subscription",
         )
     })?;
-    if let Some(exp) = oauth["expiresAt"].as_i64() {
-        if exp <= ctx.now.as_millisecond() {
+    if let Some(exp) = oauth["expiresAt"].as_i64()
+        && exp <= ctx.now.as_millisecond() {
             return Err(Fail::new(
                 "auth.expired",
                 "the Claude Code access token has expired",
@@ -288,7 +292,6 @@ fn claude(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
                 relogin,
             ));
         }
-    }
 
     let bearer = format!("Bearer {token}");
     let ua = format!("headroom/{VERSION}");
@@ -311,7 +314,12 @@ fn claude(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
             let w = &v[*key];
             let pct = w["utilization_precise"].as_f64().or(w["utilization"].as_f64())?;
             let reset = w["resets_at"].as_str().and_then(|s| s.parse::<Timestamp>().ok());
-            Some(Limit::new(*kind, *label, *window, pct, reset))
+            let lim = Limit::new(*kind, *label, *window, pct, reset);
+            // The session and all-model weekly limits gate every model.
+            Some(match *key {
+                "five_hour" | "seven_day" => lim.in_group("all"),
+                _ => lim,
+            })
         })
         .collect();
 
@@ -381,11 +389,10 @@ fn claude_usage(
     const CACHE: &str = "claude-usage.json";
     let now = ctx.now.as_second();
     let cached = read_cache(CACHE, now);
-    if let Some((body, age)) = &cached {
-        if *age < CLAUDE_CACHE_FRESH_SECS {
+    if let Some((body, age)) = &cached
+        && *age < CLAUDE_CACHE_FRESH_SECS {
             return Ok((body.clone(), Some(format!("cached {} ago", age_text(*age)))));
         }
-    }
 
     let agent = http_agent(ctx.timeout_ms);
     let url = "https://api.anthropic.com/api/oauth/usage";
@@ -477,11 +484,10 @@ fn codex(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
         let left = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(left) {
             Ok(line) => {
-                if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                    if v["id"] == json!(2) {
+                if let Ok(v) = serde_json::from_str::<Value>(&line)
+                    && v["id"] == json!(2) {
                         break Ok(v);
                     }
-                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 break Err(Fail::new(
@@ -544,7 +550,7 @@ fn codex(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
             } else {
                 (format!("{id}_{window}"), format!("{name} ({window})"))
             };
-            limits.push(Limit::new(kind, label, window, pct, reset));
+            limits.push(Limit::new(kind, label, window, pct, reset).in_group(id));
         }
     }
 
@@ -600,10 +606,11 @@ fn agy(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
     let mut limits = vec![];
     for g in arr(&v["command"]["data"]["groups"]) {
         let group = g["name"].as_str().unwrap_or("?");
+        // "Claude and GPT models" -> "Claude/GPT", to keep labels short.
         let short = group
             .trim_end_matches(" Models")
             .trim_end_matches(" models")
-            .to_string();
+            .replace(" and ", "/");
         for b in arr(&g["buckets"]) {
             let Some(rem) = b["remaining_fraction"].as_f64() else { continue };
             let window = b["window"].as_str().unwrap_or("?").to_string();
@@ -614,13 +621,10 @@ fn agy(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
             let kind = b["id"].as_str().map(String::from).unwrap_or_else(|| {
                 format!("{}_{window}", short.to_lowercase().replace(' ', "_"))
             });
-            limits.push(Limit::new(
-                kind,
-                format!("{short} ({window})"),
-                window,
-                (1.0 - rem) * 100.0,
-                reset,
-            ));
+            limits.push(
+                Limit::new(kind, format!("{short} ({window})"), window, (1.0 - rem) * 100.0, reset)
+                    .in_group(group),
+            );
         }
     }
     Ok(Report {

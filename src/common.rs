@@ -85,7 +85,7 @@ pub fn bad_arg(message: impl Into<String>) -> Fail {
         "input.bad_argument",
         message,
         false,
-        "run `headroom --help` for usage",
+        "run `room --help` for usage",
     )
 }
 
@@ -129,6 +129,29 @@ pub struct Limit {
     pub remaining: Option<f64>,
     pub reset_at: Option<Timestamp>,
     pub breakdown: Vec<(String, f64)>,
+    /// Limits in the same group draw from the same quota. When one is used
+    /// up, the others in the group cannot be used either.
+    pub group: Option<String>,
+    /// Kind of the used-up limit in the same group that blocks this one.
+    pub blocked_by: Option<String>,
+}
+
+/// At or above this percent used, a limit counts as used up.
+pub const EXHAUSTED_PERCENT: f64 = 99.5;
+
+/// Set `blocked_by` on limits whose group has another limit used up.
+pub fn mark_blocked(limits: &mut [Limit]) {
+    let exhausted: Vec<(Option<String>, String)> = limits
+        .iter()
+        .filter(|l| l.group.is_some() && l.used_percent >= EXHAUSTED_PERCENT)
+        .map(|l| (l.group.clone(), l.kind.clone()))
+        .collect();
+    for l in limits.iter_mut() {
+        l.blocked_by = exhausted
+            .iter()
+            .find(|(g, k)| *g == l.group && *k != l.kind)
+            .map(|(_, k)| k.clone());
+    }
 }
 
 impl Limit {
@@ -149,7 +172,14 @@ impl Limit {
             remaining: None,
             reset_at,
             breakdown: vec![],
+            group: None,
+            blocked_by: None,
         }
+    }
+
+    pub fn in_group(mut self, group: impl Into<String>) -> Self {
+        self.group = Some(group.into());
+        self
     }
 
     pub fn to_json(&self, ctx: &Ctx) -> Value {
@@ -165,6 +195,9 @@ impl Limit {
             "remaining": self.remaining,
             "reset_at": self.reset_at.map(|ts| rfc3339(&ts.to_zoned_datetime(ctx.tz.clone()))),
             "reset_in_seconds": self.reset_at.map(|ts| (ts.as_second() - ctx.now.as_second()).max(0)),
+            "group": self.group,
+            "active": self.used_percent > 0.0,
+            "blocked_by": self.blocked_by,
         });
         if !self.breakdown.is_empty() {
             v["breakdown"] = self

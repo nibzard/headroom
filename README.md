@@ -89,7 +89,7 @@ label when the label and reset time do not fit together.
 | Provider | Source | Needs |
 |---|---|---|
 | `zai` | z.ai monitor API | `ZAI_API_KEY` |
-| `claude` | The usage endpoint behind Claude Code's `/usage` | A Claude subscription login in `~/.claude/.credentials.json` |
+| `claude` | The usage endpoint behind Claude Code's `/usage` | A Claude subscription login in `~/.claude/.credentials.json` or, on macOS, in the Keychain |
 | `codex` | `codex app-server`, method `account/rateLimits/read` | `codex` on `PATH`, signed in |
 | `agy` | `agy usage --json` | `agy` on `PATH`, signed in |
 
@@ -103,6 +103,10 @@ Notes:
   `~/.cache/headroom/`. On HTTP 429, it shows cached data up to 6 hours
   old, with a note.
 - If the Claude token has expired, run `claude` once to refresh it.
+- On macOS, Claude Code keeps its login in the Keychain item
+  `Claude Code-credentials`. When there is no credentials file, `room`
+  reads that item with `/usr/bin/security`. The first time, macOS can ask
+  for access. Choose **Always Allow** to stop more prompts.
 
 ## Configuration
 

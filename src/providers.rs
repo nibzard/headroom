@@ -33,11 +33,16 @@ pub fn unavailable(id: &str) -> Option<String> {
             .filter(|k| !k.trim().is_empty())
             .is_none()
             .then(|| "ZAI_API_KEY is not set".to_string()),
-        "claude" => (!claude_credentials_path().is_file()).then(|| {
-            format!(
-                "no Claude Code login at {}",
-                claude_credentials_path().display()
-            )
+        "claude" => claude_credentials().is_none().then(|| {
+            let path = claude_credentials_path();
+            if cfg!(target_os = "macos") {
+                format!(
+                    "no Claude Code login at {} or in the macOS Keychain",
+                    path.display()
+                )
+            } else {
+                format!("no Claude Code login at {}", path.display())
+            }
         }),
         "codex" => which("codex")
             .is_none()
@@ -256,21 +261,99 @@ fn claude_credentials_path() -> PathBuf {
     dir.join(".credentials.json")
 }
 
+/// The macOS Keychain item where Claude Code keeps its login.
+const KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
+/// An absolute path, so that no other `security` on PATH can supply the login.
+const SECURITY_BIN: &str = "/usr/bin/security";
+
+/// Where the Claude Code login is stored.
+#[derive(Debug, PartialEq)]
+enum ClaudeCreds {
+    File(PathBuf),
+    Keychain,
+}
+
+impl ClaudeCreds {
+    fn describe(&self) -> String {
+        match self {
+            ClaudeCreds::File(path) => path.display().to_string(),
+            ClaudeCreds::Keychain => format!("the Keychain item \"{KEYCHAIN_SERVICE}\""),
+        }
+    }
+}
+
+/// Finds the Claude Code login. The credentials file comes first. On macOS,
+/// Claude Code keeps the login in the Keychain when there is no file.
+fn claude_credentials() -> Option<ClaudeCreds> {
+    let path = claude_credentials_path();
+    let is_file = path.is_file();
+    claude_source(path, is_file, || cfg!(target_os = "macos") && keychain_has_item())
+}
+
+fn claude_source(
+    path: PathBuf,
+    is_file: bool,
+    keychain_has_item: impl FnOnce() -> bool,
+) -> Option<ClaudeCreds> {
+    if is_file {
+        Some(ClaudeCreds::File(path))
+    } else {
+        keychain_has_item().then_some(ClaudeCreds::Keychain)
+    }
+}
+
+/// Checks that the Keychain item exists. Without `-w`, `security` does not
+/// read the secret, so macOS does not show an access prompt.
+fn keychain_has_item() -> bool {
+    let mut cmd = Command::new(SECURITY_BIN);
+    cmd.args(["find-generic-password", "-s", KEYCHAIN_SERVICE]);
+    run_with_timeout(cmd, "security", Duration::from_secs(5)).is_ok_and(|o| o.success)
+}
+
+/// Gets the login JSON from the output of `security find-generic-password -w`.
+fn keychain_secret(out: ProcOut) -> Result<String, Fail> {
+    let secret = out.stdout.trim();
+    if out.success && !secret.is_empty() {
+        return Ok(secret.to_string());
+    }
+    let detail = out.stderr.trim();
+    Err(Fail::new(
+        "auth.keychain_read",
+        format!(
+            "cannot read the Keychain item \"{KEYCHAIN_SERVICE}\": {}",
+            if detail.is_empty() { "no data" } else { detail }
+        ),
+        false,
+        "allow access when macOS asks (choose Always Allow), or run `claude` to sign in",
+    ))
+}
+
 fn claude(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
     let relogin = "run `claude` once to refresh the login (or /login), then retry";
-    let path = claude_credentials_path();
-    let text = std::fs::read_to_string(&path).map_err(|e| {
-        Fail::new(
-            "io.credentials_read",
-            format!("cannot read {}: {e}", path.display()),
-            false,
-            "check the file permissions",
-        )
+    let src = claude_credentials().ok_or_else(|| {
+        Fail::new("setup.not_configured", "no Claude Code login found", false, relogin)
     })?;
+    let text = match &src {
+        ClaudeCreds::File(path) => std::fs::read_to_string(path).map_err(|e| {
+            Fail::new(
+                "io.credentials_read",
+                format!("cannot read {}: {e}", path.display()),
+                false,
+                "check the file permissions",
+            )
+        })?,
+        ClaudeCreds::Keychain => {
+            let mut cmd = Command::new(SECURITY_BIN);
+            cmd.args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"]);
+            m.subprocesses += 1;
+            // The first read can show a Keychain access prompt, so allow time to answer it.
+            keychain_secret(run_with_timeout(cmd, "security", Duration::from_secs(60))?)?
+        }
+    };
     let cred: Value = serde_json::from_str(&text).map_err(|e| {
         Fail::new(
             "io.credentials_parse",
-            format!("{} is not valid JSON: {e}", path.display()),
+            format!("{} is not valid JSON: {e}", src.describe()),
             false,
             relogin,
         )
@@ -645,4 +728,43 @@ fn agy(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
         details: None,
         cache: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn out(success: bool, stdout: &str, stderr: &str) -> ProcOut {
+        ProcOut { success, stdout: stdout.into(), stderr: stderr.into() }
+    }
+
+    #[test]
+    fn claude_source_prefers_the_file_and_skips_the_keychain() {
+        let path = PathBuf::from("/x/.credentials.json");
+        let src = claude_source(path.clone(), true, || panic!("keychain checked"));
+        assert_eq!(src, Some(ClaudeCreds::File(path)));
+    }
+
+    #[test]
+    fn claude_source_uses_the_keychain_when_the_file_is_missing() {
+        let path = PathBuf::from("/x/.credentials.json");
+        assert_eq!(claude_source(path.clone(), false, || true), Some(ClaudeCreds::Keychain));
+        assert_eq!(claude_source(path, false, || false), None);
+    }
+
+    #[test]
+    fn keychain_secret_returns_the_trimmed_json() {
+        let got = keychain_secret(out(true, "{\"claudeAiOauth\":{}}\n", "")).unwrap();
+        assert_eq!(got, "{\"claudeAiOauth\":{}}");
+    }
+
+    #[test]
+    fn keychain_secret_reports_a_denied_or_failed_read() {
+        let err = keychain_secret(out(false, "", "security: The user canceled the operation.\n"))
+            .unwrap_err();
+        assert_eq!(err.code, "auth.keychain_read");
+        assert!(err.message.contains("user canceled"), "{}", err.message);
+        let err = keychain_secret(out(true, "  \n", "")).unwrap_err();
+        assert_eq!(err.code, "auth.keychain_read");
+    }
 }

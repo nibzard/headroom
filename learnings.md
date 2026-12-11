@@ -11,6 +11,10 @@ status and help findings from the sample terminal output.
 - The Claude usage endpoint (`/api/oauth/usage`) has a strict rate limit.
   The CLI caches the response (`~/.cache/headroom/claude-usage.json`),
   reuses it for 60 s, and on 429 shows cached data up to 6 h old.
+- Claude Code on macOS keeps its login in the Keychain item
+  `Claude Code-credentials`, not in `~/.claude/.credentials.json`.
+  `security find-generic-password -s <item>` (no `-w`) checks that the
+  item exists without an access prompt. Add `-w` to read the JSON.
 - Codex: use `codex app-server` with `account/rateLimits/read`. Do not
   read `~/.codex/auth.json` directly.
 - Antigravity: `agy usage --json`. An empty or 1970 `reset_time` means

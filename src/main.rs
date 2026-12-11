@@ -12,8 +12,8 @@ use common::*;
 use jiff::tz::TimeZone;
 use jiff::Timestamp;
 use render::Style;
-use serde_json::{json, Value};
-use std::io::IsTerminal;
+use serde_json::{Value, json};
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -351,7 +351,6 @@ struct Outcome {
     warnings: Vec<Value>,
     /// Some providers failed and some worked.
     partial: bool,
-    tz: Option<TimeZone>,
 }
 
 impl Outcome {
@@ -361,7 +360,6 @@ impl Outcome {
             errors: vec![],
             warnings: vec![],
             partial: false,
-            tz: None,
         }
     }
 }
@@ -379,38 +377,45 @@ fn query(
     explicit: bool,
     ctx: &Ctx,
     m: &mut Metrics,
-) -> Vec<(&'static str, ProviderResult, u64)> {
-    let results = std::thread::scope(|s| {
-        let handles: Vec<_> = ids
-            .iter()
-            .map(|&id| {
-                s.spawn(move || {
-                    let started = Instant::now();
-                    let mut pm = Metrics::default();
-                    let r = match providers::unavailable(id) {
-                        Some(why) if explicit => ProviderResult::Err(providers::not_set_up(id, why)),
-                        Some(why) => ProviderResult::Skipped(why),
-                        None => match providers::fetch(id, ctx, &mut pm) {
-                            Ok(rep) => ProviderResult::Ok(rep),
-                            Err(e) => ProviderResult::Err(e),
-                        },
-                    };
-                    (id, r, started.elapsed().as_millis() as u64, pm)
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("provider thread panicked"))
-            .collect::<Vec<_>>()
+    output: Output,
+    mut receive: impl FnMut(&'static str, ProviderResult, u64),
+) {
+    std::thread::scope(|s| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        for (index, &id) in ids.iter().enumerate() {
+            let sender = sender.clone();
+            s.spawn(move || {
+                let started = Instant::now();
+                let mut pm = Metrics::default();
+                let r = match providers::unavailable(id) {
+                    Some(why) if explicit => ProviderResult::Err(providers::not_set_up(id, why)),
+                    Some(why) => ProviderResult::Skipped(why),
+                    None => match providers::fetch(id, ctx, &mut pm) {
+                        Ok(rep) => ProviderResult::Ok(rep),
+                        Err(e) => ProviderResult::Err(e),
+                    },
+                };
+                let ms = started.elapsed().as_millis() as u64;
+                sender
+                    .send((index, id, r, ms, pm))
+                    .expect("query receiver dropped");
+            });
+        }
+        drop(sender);
+
+        let mut deliver = |(_, id, result, ms, metrics)| {
+            m.add(&metrics);
+            receive(id, result, ms);
+        };
+        match output {
+            Output::Text => receiver.into_iter().for_each(deliver),
+            Output::Json => {
+                let mut results: Vec<_> = receiver.into_iter().collect();
+                results.sort_unstable_by_key(|result| result.0);
+                results.into_iter().for_each(&mut deliver);
+            }
+        }
     });
-    results
-        .into_iter()
-        .map(|(id, r, ms, pm)| {
-            m.add(&pm);
-            (id, r, ms)
-        })
-        .collect()
 }
 
 fn make_ctx(args: &Args, tz: TimeZone) -> Ctx {
@@ -429,11 +434,20 @@ fn run_status(args: &Args, m: &mut Metrics) -> Result<Outcome, Fail> {
     let (ids, explicit) = resolve_providers(args.providers.as_deref())?;
     let ctx = make_ctx(args, tz.clone());
 
+    let now = ctx.now.to_zoned_datetime(tz.clone());
+    let mut data = json!({
+        "timezone": { "name": tz_name(&tz), "source": tz_source },
+        "now": rfc3339(&now),
+    });
+    let text_style = (args.output == Output::Text).then(|| text_style(args));
+    let rows = render::terminal_rows();
+    let mut printed_lines = 0;
+    let short = args.layout == Layout::Short;
     let mut providers_json = vec![];
     let mut errors = vec![];
     let mut warnings = vec![];
     let mut ok_count = 0;
-    for (id, r, ms) in query(&ids, explicit, &ctx, m) {
+    query(&ids, explicit, &ctx, m, args.output, |id, r, ms| {
         let mut p = json!({
             "id": id,
             "name": providers::display_name(id),
@@ -483,8 +497,33 @@ fn run_status(args: &Args, m: &mut Metrics) -> Result<Outcome, Fail> {
                 errors.push(e);
             }
         }
+        // A run with only skipped providers ends with a setup error.
+        if let Some(st) = &text_style
+            && (printed_lines > 0 || p["status"] != "skipped")
+        {
+            let pending = if printed_lines == 0 {
+                println!("{}", render::status_header(st, &data, &now, short));
+                printed_lines = 1;
+                providers_json.as_slice()
+            } else {
+                &[]
+            };
+            for provider in pending.iter().chain(std::iter::once(&p)) {
+                let mut lines = render::status_provider(st, provider, &now, &tz, short);
+                if args.layout == Layout::Auto
+                    && rows.is_some_and(|rows| printed_lines + lines.len() + 1 > rows)
+                {
+                    lines = render::status_provider(st, provider, &now, &tz, true);
+                }
+                printed_lines += lines.len();
+                for line in lines {
+                    println!("{line}");
+                }
+            }
+            flush_text();
+        }
         providers_json.push(p);
-    }
+    });
     if ok_count == 0 && errors.is_empty() {
         return Err(Fail::new(
             "setup.no_providers",
@@ -494,42 +533,74 @@ fn run_status(args: &Args, m: &mut Metrics) -> Result<Outcome, Fail> {
         ));
     }
 
+    order_errors(&mut errors, &ids);
+    data["providers"] = json!(providers_json);
     Ok(Outcome {
-        data: json!({
-            "timezone": { "name": tz_name(&tz), "source": tz_source },
-            "now": rfc3339(&ctx.now.to_zoned_datetime(tz.clone())),
-            "providers": providers_json,
-        }),
+        data,
         partial: ok_count > 0 && !errors.is_empty(),
         errors,
         warnings,
-        tz: Some(tz),
     })
+}
+
+// Keep exit codes based on the first error in provider selection order.
+fn order_errors(errors: &mut [Fail], ids: &[&str]) {
+    errors.sort_by_key(|e| ids.iter().position(|id| Some(*id) == e.provider));
+}
+
+fn text_style(args: &Args) -> Style {
+    Style::new(
+        args.color,
+        args.width.unwrap_or_else(render::terminal_width),
+    )
+}
+
+fn flush_text() {
+    std::io::stdout().flush().expect("failed to flush stdout");
 }
 
 fn run_doctor(args: &Args, m: &mut Metrics) -> Result<Outcome, Fail> {
     let mut checks = vec![];
     let mut errors = vec![];
-    // ok: Some(true) passed, Some(false) failed, None skipped.
-    let mut check = |name: String, r: Result<Result<String, Fail>, String>| match r {
-        Ok(Ok(detail)) => checks.push(json!({ "name": name, "ok": true, "detail": detail })),
-        Ok(Err(e)) => {
-            checks.push(json!({ "name": name, "ok": false, "detail": e.message }));
-            errors.push(e);
+    let text_style = (args.output == Output::Text).then(|| text_style(args));
+    let tz = resolve_tz(args.tz.as_deref());
+    let providers_sel = resolve_providers(args.providers.as_deref());
+    let name_width = providers_sel
+        .as_ref()
+        .map_or(providers::ALL.as_slice(), |(ids, _)| ids.as_slice())
+        .iter()
+        .map(|id| "provider:".len() + id.len())
+        .max()
+        .unwrap_or("providers".len());
+    let mut check = |name: String, r: Result<Result<String, Fail>, String>| {
+        let entry = match r {
+            Ok(Ok(detail)) => json!({ "name": name, "ok": true, "detail": detail }),
+            Ok(Err(e)) => {
+                let entry = json!({ "name": name, "ok": false, "detail": e.message });
+                errors.push(e);
+                entry
+            }
+            Err(why) => json!({ "name": name, "ok": null, "detail": format!("skipped: {why}") }),
+        };
+        if let Some(st) = &text_style {
+            render::doctor_check(st, &entry, name_width);
+            flush_text();
         }
-        Err(why) => checks.push(json!({ "name": name, "ok": null, "detail": format!("skipped: {why}") })),
+        checks.push(entry);
     };
 
     check(
         "config".into(),
         Ok(config_path().and_then(|p| {
             Ok(match read_config()? {
-                None => format!("{} (none; optional)", render::tilde(&p.display().to_string())),
+                None => format!(
+                    "{} (none; optional)",
+                    render::tilde(&p.display().to_string())
+                ),
                 Some(_) => format!("{} (found)", render::tilde(&p.display().to_string())),
             })
         })),
     );
-    let tz = resolve_tz(args.tz.as_deref());
     check(
         "timezone".into(),
         Ok(tz
@@ -537,13 +608,16 @@ fn run_doctor(args: &Args, m: &mut Metrics) -> Result<Outcome, Fail> {
             .map(|(tz, src)| format!("{} (from {src})", tz_name(tz)))
             .map_err(Clone::clone)),
     );
-    let providers_sel = resolve_providers(args.providers.as_deref());
     check(
         "providers".into(),
         Ok(providers_sel
             .as_ref()
             .map(|(ids, explicit)| {
-                format!("{} ({})", ids.join(","), if *explicit { "chosen" } else { "all" })
+                format!(
+                    "{} ({})",
+                    ids.join(","),
+                    if *explicit { "chosen" } else { "all" }
+                )
             })
             .map_err(Clone::clone)),
     );
@@ -551,7 +625,7 @@ fn run_doctor(args: &Args, m: &mut Metrics) -> Result<Outcome, Fail> {
     let tz = tz.map(|x| x.0).unwrap_or_else(|_| TimeZone::system());
     let ctx = make_ctx(args, tz);
     let (ids, explicit) = providers_sel.unwrap_or((providers::ALL.to_vec(), false));
-    for (id, r, ms) in query(&ids, explicit, &ctx, m) {
+    query(&ids, explicit, &ctx, m, args.output, |id, r, ms| {
         let name = format!("provider:{id}");
         match r {
             ProviderResult::Ok(rep) => check(
@@ -566,6 +640,10 @@ fn run_doctor(args: &Args, m: &mut Metrics) -> Result<Outcome, Fail> {
             ProviderResult::Skipped(why) => check(name, Err(why)),
             ProviderResult::Err(e) => check(name, Ok(Err(e))),
         }
+    });
+    order_errors(&mut errors, &ids);
+    if let Some(st) = &text_style {
+        render::doctor_hints(st, &errors);
     }
     Ok(Outcome {
         errors,
@@ -637,8 +715,8 @@ fn main() {
     let mut m = Metrics::default();
     let detected = detect_output(&argv);
 
-    let (command, output, color, width, layout, result) = match parse_args(&argv, detected) {
-        Err(e) => ("unknown", detected, false, None, Layout::Auto, Err(e)),
+    let (command, output, color, width, result) = match parse_args(&argv, detected) {
+        Err(e) => ("unknown", detected, false, None, Err(e)),
         Ok(args) => {
             let result = match &args.cmd {
                 Cmd::Help => {
@@ -651,14 +729,14 @@ fn main() {
                 Cmd::Doctor => run_doctor(&args, &mut m),
                 Cmd::SetTz(name) => run_set_tz(name),
             };
-            (args.cmd.name(), args.output, args.color, args.width, args.layout, result)
+            (args.cmd.name(), args.output, args.color, args.width, result)
         }
     };
 
     // A fatal error becomes an outcome with no data and one error.
-    let (data, errors, warnings, partial, tz) = match result {
-        Ok(o) => (Some(o.data), o.errors, o.warnings, o.partial, o.tz),
-        Err(e) => (None, vec![e], vec![], false, None),
+    let (data, errors, warnings, partial) = match result {
+        Ok(o) => (Some(o.data), o.errors, o.warnings, o.partial),
+        Err(e) => (None, vec![e], vec![], false),
     };
     let (status, exit) = match errors.first() {
         None => ("ok", 0),
@@ -691,34 +769,18 @@ fn main() {
         }
         Output::Text => {
             let st = Style::new(color, width.unwrap_or_else(render::terminal_width));
-            match (command, &data, &tz) {
-                ("status", Some(d), Some(tz)) => {
-                    let lines = if layout == Layout::Short {
-                        render::render_status(&st, d, tz, true)
-                    } else {
-                        let full = render::render_status(&st, d, tz, false);
-                        if layout == Layout::Auto
-                            && render::terminal_rows().is_some_and(|rows| full.len() + 1 > rows)
-                        {
-                            render::render_status(&st, d, tz, true)
-                        } else {
-                            full
-                        }
-                    };
-                    for line in lines {
-                        println!("{line}");
-                    }
-                }
-                ("doctor", Some(d), _) => render::render_doctor(&st, d, &errors),
-                ("set-tz", Some(d), _) => {
+            match (command, &data) {
+                ("set-tz", Some(d)) => {
                     let path = render::tilde(d["config_path"].as_str().unwrap_or("?"));
                     let msg = match d["timezone"].as_str() {
                         Some(name) => format!("Saved time zone {name} to {path}"),
-                        None => format!("Cleared the saved time zone in {path}. Using the system time zone."),
+                        None => format!(
+                            "Cleared the saved time zone in {path}. Using the system time zone."
+                        ),
                     };
                     render::print_text(&st, &msg);
                 }
-                ("version", Some(d), _) => {
+                ("version", Some(d)) => {
                     println!("room (headroom) {}", d["version"].as_str().unwrap_or("?"))
                 }
                 _ => {}

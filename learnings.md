@@ -33,8 +33,10 @@ status and help findings from the sample terminal output.
 - The MacBook runs only the Rex app (a client). There is no Rex server on
   it to reach over Tailscale.
 - Compact and full status use the same quota rows. Both keep blockers,
-  reset times, and cache notes. Automatic layout switches to compact
-  when the full view and prompt exceed the terminal height.
+  reset times, and cache notes. Automatic layout checks the remaining
+  terminal height for each provider section.
+- Text status and doctor consume provider results in completion order.
+  JSON collects every result and preserves provider selection order.
 - JSON schema version 2 adds `limits[].exhausted` and an optional provider
   `cache` object with age and stale status. Agents can pass `--json` on
   any terminal and read successful providers from a partial response.

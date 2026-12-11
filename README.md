@@ -31,7 +31,7 @@ Antigravity
 Install a prebuilt binary on Linux (x86-64 or ARM64):
 
 ```sh
-curl -fsSL https://github.com/nibzard/headroom/releases/download/v0.7.0/install.sh | sh
+curl -fsSL https://github.com/nibzard/headroom/releases/download/v0.7.1/install.sh | sh
 ```
 
 The installer checks the binary's SHA-256 checksum and installs `room` in
@@ -41,7 +41,7 @@ different directory, set `ROOM_INSTALL_DIR` for `sh`.
 To build from source, use a stable Rust toolchain:
 
 ```sh
-cargo install --locked --git https://github.com/nibzard/headroom --tag v0.7.0
+cargo install --locked --git https://github.com/nibzard/headroom --tag v0.7.1
 ```
 
 ## Use
@@ -70,8 +70,12 @@ Run `room --help` for the option list.
 
 Both text views use the same quota rows and display time zone. The full
 view adds provider spacing, counts, and countdowns when space permits.
-It can show quota bars at 100 columns or more. The CLI uses the compact
-view when the full view would exceed the terminal height. Use `--short`
+It can show quota bars at 100 columns or more. Text output for `room` and
+`room doctor` shows provider results as they arrive. JSON returns one
+response after all providers finish.
+
+In automatic mode, `room` uses compact output for a provider when its
+full section would exceed the remaining terminal height. Use `--short`
 or `--full` to choose a view. `--details` uses the full view by default.
 
 Use `--width` to set the width. Otherwise, `room` checks `COLUMNS`, then

@@ -316,9 +316,7 @@ fn print_wrapped(
 
 // -------------------------------------------------------------- status
 
-pub fn render_status(st: &Style, d: &Value, tz: &TimeZone, short: bool) -> Vec<String> {
-    let now = parse_ts(&d["now"]).unwrap_or_else(Timestamp::now);
-    let now = now.to_zoned_datetime(tz.clone());
+pub fn status_header(st: &Style, d: &Value, now: &ZonedDateTime, short: bool) -> String {
     let full = format!(
         "· {} · {}",
         now.strftime("%Y-%m-%d %H:%M %Z"),
@@ -334,58 +332,75 @@ pub fn render_status(st: &Style, d: &Value, tz: &TimeZone, short: bool) -> Vec<S
             .find(|m| 10 + cells(m) <= st.width)
             .unwrap_or(&compact)
     };
-    let mut lines = vec![format!("{}  {}", st.bold("AI usage"), st.dim(meta))];
+    format!("{}  {}", st.bold("AI usage"), st.dim(meta))
+}
 
-    let lw = arr(&d["providers"])
-        .flat_map(|p| arr(&p["limits"]))
+pub fn status_provider(
+    st: &Style,
+    p: &Value,
+    now: &ZonedDateTime,
+    tz: &TimeZone,
+    short: bool,
+) -> Vec<String> {
+    let lw = arr(&p["limits"])
         .map(|l| cells(&limit_label(l)))
         .max()
         .unwrap_or(0)
         .min(24);
-
-    for p in arr(&d["providers"]) {
-        if !short {
-            lines.push(String::new());
+    let mut lines = Vec::new();
+    if !short {
+        lines.push(String::new());
+    }
+    let name = p["name"].as_str().unwrap_or("?");
+    match p["status"].as_str() {
+        Some("skipped") => {
+            let reason = p["skip_reason"].as_str().unwrap_or("");
+            let text = if short {
+                format!("{name} · skipped")
+            } else {
+                format!("{name} · skipped ({reason})")
+            };
+            print_wrapped(&mut lines, &text, st.width, "", "  ", |s| st.dim(s));
         }
-        let name = p["name"].as_str().unwrap_or("?");
-        match p["status"].as_str() {
-            Some("skipped") => {
-                let reason = p["skip_reason"].as_str().unwrap_or("");
-                let text = if short {
-                    format!("{name} · skipped")
-                } else {
-                    format!("{name} · skipped ({reason})")
-                };
-                print_wrapped(&mut lines, &text, st.width, "", "  ", |s| st.dim(s));
+        Some("error") => {
+            let e = &p["error"];
+            let code = e["code"].as_str().unwrap_or("error");
+            let heading = format!("{name} · {code}");
+            print_wrapped(&mut lines, &heading, st.width, "", "  ", |s| st.red(s));
+            if !short {
+                let message = e["message"].as_str().unwrap_or("");
+                print_wrapped(
+                    &mut lines,
+                    message,
+                    st.width - 2,
+                    "  ",
+                    "  ",
+                    str::to_string,
+                );
+                let first = format!("  {} ", st.dim("hint:"));
+                lines.extend(wrap(
+                    e["hint"].as_str().unwrap_or(""),
+                    st.width,
+                    &first,
+                    "        ",
+                ));
             }
-            Some("error") => {
-                let e = &p["error"];
-                let code = e["code"].as_str().unwrap_or("error");
-                let heading = format!("{name} · {code}");
-                print_wrapped(&mut lines, &heading, st.width, "", "  ", |s| st.red(s));
-                if !short {
-                    let message = e["message"].as_str().unwrap_or("");
-                    print_wrapped(&mut lines, message, st.width - 2, "  ", "  ", str::to_string);
-                    let first = format!("  {} ", st.dim("hint:"));
-                    lines.extend(wrap(e["hint"].as_str().unwrap_or(""), st.width, &first, "        "));
-                }
+        }
+        _ => {
+            let mut heading = st.bold(&st.cyan(name));
+            if let Some(plan) = p["plan"].as_str() {
+                heading.push_str(&format!(" · {}", st.dim(&plan.to_uppercase())));
             }
-            _ => {
-                let mut heading = st.bold(&st.cyan(name));
-                if let Some(plan) = p["plan"].as_str() {
-                    heading.push_str(&format!(" · {}", st.dim(&plan.to_uppercase())));
-                }
-                lines.push(heading);
-                let limits: Vec<_> = arr(&p["limits"]).collect();
-                for l in &limits {
-                    render_limit(&mut lines, st, l, &limits, &now, lw, short);
-                }
-                for n in arr(&p["notes"]).filter_map(Value::as_str) {
-                    print_wrapped(&mut lines, n, st.width - 4, "  · ", "    ", |s| st.dim(s));
-                }
-                if let Some(details) = p.get("details").filter(|d| !d.is_null()) {
-                    render_zai_details(&mut lines, st, details, tz);
-                }
+            lines.push(heading);
+            let limits: Vec<_> = arr(&p["limits"]).collect();
+            for l in &limits {
+                render_limit(&mut lines, st, l, &limits, now, lw, short);
+            }
+            for n in arr(&p["notes"]).filter_map(Value::as_str) {
+                print_wrapped(&mut lines, n, st.width - 4, "  · ", "    ", |s| st.dim(s));
+            }
+            if let Some(details) = p.get("details").filter(|d| !d.is_null()) {
+                render_zai_details(&mut lines, st, details, tz);
             }
         }
     }
@@ -584,36 +599,32 @@ fn render_zai_details(o: &mut Vec<String>, st: &Style, d: &Value, tz: &TimeZone)
 
 // --------------------------------------------------- doctor and errors
 
-pub fn render_doctor(st: &Style, d: &Value, errors: &[Fail]) {
-    // Name column: the longest check name.
-    let nw = arr(&d["checks"])
-        .map(|c| c["name"].as_str().unwrap_or("").chars().count())
-        .max()
-        .unwrap_or(8);
-    for c in arr(&d["checks"]) {
-        let mark = match c["ok"].as_bool() {
-            Some(true) => st.green("✓"),
-            Some(false) => st.red("✗"),
-            None => st.dim("-"),
-        };
-        let name = c["name"].as_str().unwrap_or("?");
-        let detail = c["detail"].as_str().unwrap_or("");
-        // Name and detail on one line when both fit. Otherwise wrap the
-        // detail in its column, or below the name when the column is narrow.
-        let first = format!("{mark} {name:<nw$} ");
-        if nw + 3 + detail.chars().count() <= st.width {
-            println!("{first}{detail}");
-        } else if st.width >= nw + 3 + 24 {
-            for line in wrap(detail, st.width, &first, &" ".repeat(nw + 3)) {
-                println!("{line}");
-            }
-        } else {
-            println!("{mark} {name}");
-            for line in wrap(detail, st.width, "    ", "    ") {
-                println!("{line}");
-            }
+pub fn doctor_check(st: &Style, c: &Value, nw: usize) {
+    let mark = match c["ok"].as_bool() {
+        Some(true) => st.green("✓"),
+        Some(false) => st.red("✗"),
+        None => st.dim("-"),
+    };
+    let name = c["name"].as_str().unwrap_or("?");
+    let detail = c["detail"].as_str().unwrap_or("");
+    // Name and detail on one line when both fit. Otherwise wrap the
+    // detail in its column, or below the name when the column is narrow.
+    let first = format!("{mark} {name:<nw$} ");
+    if nw + 3 + detail.chars().count() <= st.width {
+        println!("{first}{detail}");
+    } else if st.width >= nw + 3 + 24 {
+        for line in wrap(detail, st.width, &first, &" ".repeat(nw + 3)) {
+            println!("{line}");
+        }
+    } else {
+        println!("{mark} {name}");
+        for line in wrap(detail, st.width, "    ", "    ") {
+            println!("{line}");
         }
     }
+}
+
+pub fn doctor_hints(st: &Style, errors: &[Fail]) {
     for e in errors {
         let first = format!("  {} ", st.dim(&format!("{}:", e.code)));
         for line in wrap(&e.hint, st.width, &first, "    ") {
@@ -813,7 +824,10 @@ mod tests {
         });
         for width in [30, 49, 100] {
             for short in [false, true] {
-                let lines = render_status(&Style::new(true, width), &data, &tz, short);
+                let style = Style::new(true, width);
+                let now = ctx.now.to_zoned_datetime(tz.clone());
+                let mut lines = vec![status_header(&style, &data, &now, short)];
+                lines.extend(status_provider(&style, &data["providers"][0], &now, &tz, short));
                 assert!(lines.iter().all(|line| cells(line) <= width), "{lines:?}");
                 let output = lines.join("\n");
                 for expected in [

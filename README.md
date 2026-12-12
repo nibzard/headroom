@@ -31,7 +31,7 @@ Antigravity
 Install a prebuilt binary on Linux (x86-64 or ARM64):
 
 ```sh
-curl -fsSL https://github.com/nibzard/headroom/releases/download/v0.7.1/install.sh | sh
+curl -fsSL https://github.com/nibzard/headroom/releases/download/v0.7.2/install.sh | sh
 ```
 
 The installer checks the binary's SHA-256 checksum and installs `room` in
@@ -41,7 +41,7 @@ different directory, set `ROOM_INSTALL_DIR` for `sh`.
 To build from source, use a stable Rust toolchain:
 
 ```sh
-cargo install --locked --git https://github.com/nibzard/headroom --tag v0.7.1
+cargo install --locked --git https://github.com/nibzard/headroom --tag v0.7.2
 ```
 
 ## Use

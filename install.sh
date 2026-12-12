@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-version=v0.7.1
+version=v0.7.2
 base_url="https://github.com/nibzard/headroom/releases/download/$version"
 install_dir=${ROOM_INSTALL_DIR:-"$HOME/.local/bin"}
 

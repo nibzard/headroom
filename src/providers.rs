@@ -328,8 +328,14 @@ fn keychain_secret(out: ProcOut) -> Result<String, Fail> {
     ))
 }
 
-fn claude(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
-    let relogin = "run `claude` once to refresh the login (or /login), then retry";
+/// Read the Claude Code login from the credentials file or, on macOS, the
+/// Keychain. Returns the `claudeAiOauth` object, its access token, and
+/// whether the token has expired.
+fn claude_read_login(
+    ctx: &Ctx,
+    m: &mut Metrics,
+    relogin: &str,
+) -> Result<(Value, String, bool), Fail> {
     let src = claude_credentials().ok_or_else(|| {
         Fail::new("setup.not_configured", "no Claude Code login found", false, relogin)
     })?;
@@ -358,24 +364,56 @@ fn claude(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
             relogin,
         )
     })?;
-    let oauth = &cred["claudeAiOauth"];
-    let token = oauth["accessToken"].as_str().filter(|t| !t.is_empty()).ok_or_else(|| {
-        Fail::new(
-            "auth.not_logged_in",
-            "Claude Code has no subscription (OAuth) login",
-            false,
-            "sign in to Claude Code with a Claude subscription",
-        )
-    })?;
-    if let Some(exp) = oauth["expiresAt"].as_i64()
-        && exp <= ctx.now.as_millisecond() {
-            return Err(Fail::new(
-                "auth.expired",
-                "the Claude Code access token has expired",
+    let oauth = cred["claudeAiOauth"].clone();
+    let token = oauth["accessToken"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .map(String::from)
+        .ok_or_else(|| {
+            Fail::new(
+                "auth.not_logged_in",
+                "Claude Code has no subscription (OAuth) login",
                 false,
-                relogin,
-            ));
+                "sign in to Claude Code with a Claude subscription",
+            )
+        })?;
+    let expired = oauth["expiresAt"]
+        .as_i64()
+        .is_some_and(|exp| exp <= ctx.now.as_millisecond());
+    Ok((oauth, token, expired))
+}
+
+/// Ask Claude Code to refresh its own login. `claude auth status` renews
+/// an expired access token and makes no model call. headroom never writes
+/// the credentials file itself, because the refresh token is single-use.
+fn claude_refresh(ctx: &Ctx, m: &mut Metrics) {
+    let bin = which("claude").unwrap_or_else(|| "claude".into());
+    let mut cmd = Command::new(bin);
+    cmd.args(["auth", "status", "--json"]).current_dir(std::env::temp_dir());
+    m.subprocesses += 1;
+    let timeout = Duration::from_millis(ctx.timeout_ms.max(15_000));
+    let _ = run_with_timeout(cmd, "claude auth status", timeout);
+}
+
+fn claude(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
+    let relogin = "run `claude auth status` or `claude` to refresh the login (or /login), then retry";
+    let (mut oauth, mut token, mut expired) = claude_read_login(ctx, m, relogin)?;
+    let mut notes = Vec::new();
+    if expired {
+        claude_refresh(ctx, m);
+        (oauth, token, expired) = claude_read_login(ctx, m, relogin)?;
+        if !expired {
+            notes.push("refreshed the expired login".to_string());
         }
+    }
+    if expired {
+        return Err(Fail::new(
+            "auth.expired",
+            "the Claude Code access token has expired and the refresh failed",
+            false,
+            relogin,
+        ));
+    }
 
     let bearer = format!("Bearer {token}");
     let ua = format!("headroom/{VERSION}");
@@ -407,7 +445,6 @@ fn claude(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
         })
         .collect();
 
-    let mut notes = Vec::new();
     if let Some(cache) = &cache {
         let age = age_text(cache.age_seconds);
         notes.push(if cache.stale {

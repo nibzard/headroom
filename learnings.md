@@ -44,8 +44,15 @@ status and help findings from the sample terminal output.
 - JSON schema version 2 adds `limits[].exhausted` and an optional provider
   `cache` object with age and stale status. Agents can pass `--json` on
   any terminal and read successful providers from a partial response.
-- Never write credential files. On an expired Claude token, ask the user
-  to run `claude` to refresh it.
+- Never write credential files. Claude refresh tokens are single-use: a
+  refresh rotates both tokens, and the old refresh token stops working.
+  On an expired Claude token, run `claude auth status --json`. It
+  refreshes the login without a model call (verified with Claude Code
+  2.1.331, 2026-12-12). Then read the file again.
+- Do not test a real refresh against a copy of the credentials. It
+  rotates the refresh token and signs out the real login. Use a fake
+  `claude` script on `PATH` that edits `expiresAt` in a temporary
+  `CLAUDE_CONFIG_DIR`.
 - Rust ignores SIGPIPE, so `println!` panics on `| head`. `main` restores
   the default handler with a small FFI call to `signal`.
 - jiff 1.x renamed `Zoned` to `ZonedDateTime` and `to_zoned` to
@@ -53,3 +60,5 @@ status and help findings from the sample terminal output.
 - The shell installer and README pin the same release tag. Update both
   for a new release. Upload `install.sh` and a `room-OS-ARCH` binary with
   a matching `.sha256` file for each supported target.
+- Z.ai details group usage by model, hour, and tool. A dashboard export
+  may report daily usage by key. See the [per-key usage research](/notes/2026-12-11-zai-per-key-usage.md).

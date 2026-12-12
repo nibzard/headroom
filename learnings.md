@@ -74,3 +74,8 @@ status and help findings from the sample terminal output.
   `agy_report`) are pure functions. Test them with trimmed real
   responses. CI runs fmt, clippy with `-D warnings`, and tests on Linux
   and macOS.
+- Release build: `cargo zigbuild --release --locked --target
+  {x86_64,aarch64}-unknown-linux-musl --config profile.release.strip=true`,
+  then copy each binary to a new `target/dist-vX.Y.Z/` with a `.sha256`
+  file that holds only the digest. Tag after CI passes on the release
+  commit.

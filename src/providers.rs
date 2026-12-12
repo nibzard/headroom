@@ -140,7 +140,29 @@ fn zai(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
     let quota = zai_get(&agent, &key, "quota/limit", &[], ctx, m)?;
     let q = &quota["data"];
 
-    let limits = arr(&q["limits"])
+    let limits = zai_limits(q);
+
+    // Keep the quota when only the breakdown fails.
+    let mut notes = vec![];
+    let details = if ctx.details {
+        zai_details(&agent, &key, ctx, m)
+            .map_err(|e| notes.push(format!("usage breakdown failed: {}", e.message)))
+            .ok()
+    } else {
+        None
+    };
+    Ok(Report {
+        plan: q["level"].as_str().map(String::from),
+        limits,
+        notes,
+        details,
+        cache: None,
+    })
+}
+
+/// Turn the `data` of a z.ai quota response into limits.
+fn zai_limits(q: &Value) -> Vec<Limit> {
+    arr(&q["limits"])
         .map(|l| {
             let reset = l["nextResetTime"]
                 .as_i64()
@@ -174,20 +196,7 @@ fn zai(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
                 .collect();
             lim
         })
-        .collect();
-
-    let details = if ctx.details {
-        Some(zai_details(&agent, &key, ctx, m)?)
-    } else {
-        None
-    };
-    Ok(Report {
-        plan: q["level"].as_str().map(String::from),
-        limits,
-        notes: vec![],
-        details,
-        cache: None,
-    })
+        .collect()
 }
 
 /// Model and tool usage over the last `ctx.hours` hours.
@@ -348,12 +357,8 @@ fn keychain_secret(out: ProcOut) -> Result<String, Fail> {
 
 /// Read the Claude Code login from the credentials file or, on macOS, the
 /// Keychain. Returns the `claudeAiOauth` object, its access token, and
-/// whether the token has expired.
-fn claude_read_login(
-    ctx: &Ctx,
-    m: &mut Metrics,
-    relogin: &str,
-) -> Result<(Value, String, bool), Fail> {
+/// its expiry time in milliseconds, when the login has one.
+fn claude_read_login(m: &mut Metrics, relogin: &str) -> Result<(Value, String, Option<i64>), Fail> {
     let src = claude_credentials().ok_or_else(|| {
         Fail::new(
             "setup.not_configured",
@@ -400,14 +405,48 @@ fn claude_read_login(
                 "sign in to Claude Code with a Claude subscription",
             )
         })?;
-    let expired = oauth["expiresAt"]
-        .as_i64()
-        .is_some_and(|exp| exp <= ctx.now.as_millisecond());
-    Ok((oauth, token, expired))
+    let expires_at = oauth["expiresAt"].as_i64();
+    Ok((oauth, token, expires_at))
+}
+
+/// Refresh a token that has less than this many milliseconds left, so that
+/// it does not expire between the check and the request.
+const CLAUDE_REFRESH_MARGIN_MS: i64 = 5 * 60 * 1000;
+
+#[derive(Debug, PartialEq)]
+enum TokenState {
+    Valid,
+    ExpiresSoon,
+    Expired,
+}
+
+fn token_state(expires_at: Option<i64>, now_ms: i64) -> TokenState {
+    match expires_at {
+        Some(exp) if exp <= now_ms => TokenState::Expired,
+        Some(exp) if exp - now_ms < CLAUDE_REFRESH_MARGIN_MS => TokenState::ExpiresSoon,
+        _ => TokenState::Valid,
+    }
+}
+
+/// The usage cache file for one Claude account, so that two logins never
+/// share cached data.
+fn claude_cache_name(oauth: &Value) -> String {
+    let id: String = oauth["accountUuid"]
+        .as_str()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(64)
+        .collect();
+    if id.is_empty() {
+        "claude-usage.json".to_string()
+    } else {
+        format!("claude-usage-{id}.json")
+    }
 }
 
 /// Ask Claude Code to refresh its own login. `claude auth status` renews
-/// an expired access token and makes no model call. headroom never writes
+/// an expired or nearly expired access token and makes no model call. headroom never writes
 /// the credentials file itself, because the refresh token is single-use.
 fn claude_refresh(ctx: &Ctx, m: &mut Metrics) {
     let bin = which("claude").unwrap_or_else(|| "claude".into());
@@ -422,16 +461,19 @@ fn claude_refresh(ctx: &Ctx, m: &mut Metrics) {
 fn claude(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
     let relogin =
         "run `claude auth status` or `claude` to refresh the login (or /login), then retry";
-    let (mut oauth, mut token, mut expired) = claude_read_login(ctx, m, relogin)?;
+    let now_ms = ctx.now.as_millisecond();
+    let (mut oauth, mut token, mut expires_at) = claude_read_login(m, relogin)?;
     let mut notes = Vec::new();
-    if expired {
+    if token_state(expires_at, now_ms) != TokenState::Valid {
         claude_refresh(ctx, m);
-        (oauth, token, expired) = claude_read_login(ctx, m, relogin)?;
-        if !expired {
-            notes.push("refreshed the expired login".to_string());
+        let before = expires_at;
+        (oauth, token, expires_at) = claude_read_login(m, relogin)?;
+        if expires_at != before {
+            notes.push("refreshed the login".to_string());
         }
     }
-    if expired {
+    // A token that expires soon still works for this request.
+    if token_state(expires_at, now_ms) == TokenState::Expired {
         return Err(Fail::new(
             "auth.expired",
             "the Claude Code access token has expired and the refresh failed",
@@ -447,37 +489,9 @@ fn claude(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
         ("anthropic-beta", "oauth-2025-04-20"),
         ("User-Agent", ua.as_str()),
     ];
-    let (v, cache) = claude_usage(ctx, m, &headers, relogin)?;
+    let (v, cache) = claude_usage(ctx, m, &headers, relogin, &claude_cache_name(&oauth))?;
 
-    let windows = [
-        ("five_hour", "session_5h", "Session (5h)", "5h"),
-        ("seven_day", "weekly", "Weekly (all models)", "weekly"),
-        ("seven_day_opus", "weekly_opus", "Weekly (Opus)", "weekly"),
-        (
-            "seven_day_sonnet",
-            "weekly_sonnet",
-            "Weekly (Sonnet)",
-            "weekly",
-        ),
-    ];
-    let limits = windows
-        .iter()
-        .filter_map(|(key, kind, label, window)| {
-            let w = &v[*key];
-            let pct = w["utilization_precise"]
-                .as_f64()
-                .or(w["utilization"].as_f64())?;
-            let reset = w["resets_at"]
-                .as_str()
-                .and_then(|s| s.parse::<Timestamp>().ok());
-            let lim = Limit::new(*kind, *label, *window, pct, reset);
-            // The session and all-model weekly limits gate every model.
-            Some(match *key {
-                "five_hour" | "seven_day" => lim.in_group("all"),
-                _ => lim,
-            })
-        })
-        .collect();
+    let limits = claude_limits(&v);
 
     if let Some(cache) = &cache {
         let age = age_text(cache.age_seconds);
@@ -501,6 +515,39 @@ fn claude(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
         details: None,
         cache,
     })
+}
+
+/// Turn a Claude usage response into limits.
+fn claude_limits(v: &Value) -> Vec<Limit> {
+    let windows = [
+        ("five_hour", "session_5h", "Session (5h)", "5h"),
+        ("seven_day", "weekly", "Weekly (all models)", "weekly"),
+        ("seven_day_opus", "weekly_opus", "Weekly (Opus)", "weekly"),
+        (
+            "seven_day_sonnet",
+            "weekly_sonnet",
+            "Weekly (Sonnet)",
+            "weekly",
+        ),
+    ];
+    windows
+        .iter()
+        .filter_map(|(key, kind, label, window)| {
+            let w = &v[*key];
+            let pct = w["utilization_precise"]
+                .as_f64()
+                .or(w["utilization"].as_f64())?;
+            let reset = w["resets_at"]
+                .as_str()
+                .and_then(|s| s.parse::<Timestamp>().ok());
+            let lim = Limit::new(*kind, *label, *window, pct, reset);
+            // The session and all-model weekly limits gate every model.
+            Some(match *key {
+                "five_hour" | "seven_day" => lim.in_group("all"),
+                _ => lim,
+            })
+        })
+        .collect()
 }
 
 /// The Claude usage endpoint has a strict rate limit. Reuse a response
@@ -549,10 +596,10 @@ fn claude_usage(
     m: &mut Metrics,
     headers: &[(&str, &str)],
     relogin: &str,
+    cache_name: &str,
 ) -> Result<(Value, Option<CacheInfo>), Fail> {
-    const CACHE: &str = "claude-usage.json";
     let now = ctx.now.as_second();
-    let cached = read_cache(CACHE, now);
+    let cached = read_cache(cache_name, now);
     if let Some((body, age)) = &cached
         && *age < CLAUDE_CACHE_FRESH_SECS
     {
@@ -586,7 +633,7 @@ fn claude_usage(
         });
     match result {
         Ok(v) => {
-            write_cache(CACHE, now, &v);
+            write_cache(cache_name, now, &v);
             Ok((v, None))
         }
         Err(e) if e.code == "api.rate_limited" => match cached {
@@ -689,8 +736,11 @@ fn codex(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
     drop(stdin);
     let _ = child.kill();
     let _ = child.wait();
-    let v = response?;
+    codex_report(&response?)
+}
 
+/// Turn the `account/rateLimits/read` answer into a report.
+fn codex_report(v: &Value) -> Result<Report, Fail> {
     if let Some(err) = v.get("error") {
         let msg = err["message"].as_str().unwrap_or("unknown error");
         return Err(Fail::new(
@@ -714,13 +764,7 @@ fn codex(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
             let Some(pct) = w["usedPercent"].as_f64() else {
                 continue;
             };
-            let mins = w["windowDurationMins"].as_i64().unwrap_or(0);
-            let window = match mins {
-                300 => "5h".to_string(),
-                10080 => "weekly".to_string(),
-                m if m % 1440 == 0 && m > 0 => format!("{}d", m / 1440),
-                m => format!("{}h", m / 60),
-            };
+            let window = codex_window(w["windowDurationMins"].as_i64().unwrap_or(0));
             let reset = w["resetsAt"]
                 .as_i64()
                 .and_then(|s| Timestamp::from_second(s).ok())
@@ -767,6 +811,18 @@ fn codex(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
     })
 }
 
+/// A short name for a Codex window length in minutes.
+fn codex_window(mins: i64) -> String {
+    match mins {
+        300 => "5h".to_string(),
+        10080 => "weekly".to_string(),
+        m if m <= 0 => "?".to_string(),
+        m if m % 1440 == 0 => format!("{}d", m / 1440),
+        m if m % 60 == 0 => format!("{}h", m / 60),
+        m => format!("{m}m"),
+    }
+}
+
 // ----------------------------------------------------------- Antigravity
 
 fn agy(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
@@ -776,6 +832,11 @@ fn agy(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
         .current_dir(std::env::temp_dir());
     m.subprocesses += 1;
     let out = run_with_timeout(cmd, "agy usage", Duration::from_millis(ctx.timeout_ms))?;
+    agy_report(&out)
+}
+
+/// Turn the output of `agy usage --json` into a report.
+fn agy_report(out: &ProcOut) -> Result<Report, Fail> {
     let v = serde_json::from_str::<Value>(out.stdout.trim()).map_err(|e| {
         let detail = out.stderr.lines().last().unwrap_or("").trim().to_string();
         Fail::new(
@@ -849,6 +910,156 @@ mod tests {
             stdout: stdout.into(),
             stderr: stderr.into(),
         }
+    }
+
+    fn kinds(limits: &[Limit]) -> Vec<&str> {
+        limits.iter().map(|l| l.kind.as_str()).collect()
+    }
+
+    #[test]
+    fn token_state_refreshes_before_the_token_expires() {
+        let now = 1_000_000_000;
+        assert_eq!(token_state(None, now), TokenState::Valid);
+        assert_eq!(token_state(Some(now + 3_600_000), now), TokenState::Valid);
+        assert_eq!(
+            token_state(Some(now + 60_000), now),
+            TokenState::ExpiresSoon
+        );
+        assert_eq!(token_state(Some(now), now), TokenState::Expired);
+        assert_eq!(token_state(Some(now - 1), now), TokenState::Expired);
+    }
+
+    #[test]
+    fn claude_cache_name_is_per_account_and_safe() {
+        let name = claude_cache_name(&json!({"accountUuid": "ab12-cd34"}));
+        assert_eq!(name, "claude-usage-ab12-cd34.json");
+        let other = claude_cache_name(&json!({"accountUuid": "ff00-0000"}));
+        assert_ne!(name, other);
+        assert_eq!(
+            claude_cache_name(&json!({"accountUuid": "../../etc"})),
+            "claude-usage-etc.json"
+        );
+        assert_eq!(claude_cache_name(&json!({})), "claude-usage.json");
+    }
+
+    #[test]
+    fn claude_limits_reads_windows_and_skips_missing_ones() {
+        let v = json!({
+            "five_hour": {"utilization": 12.0, "resets_at": "2026-12-12T17:39:59Z"},
+            "seven_day": {"utilization": 3.0, "utilization_precise": 3.6,
+                          "resets_at": "2026-12-18T10:59:59Z"},
+            "seven_day_opus": null,
+        });
+        let limits = claude_limits(&v);
+        assert_eq!(kinds(&limits), ["session_5h", "weekly"]);
+        assert_eq!(limits[1].used_percent, 3.6);
+        assert_eq!(limits[0].group.as_deref(), Some("all"));
+        assert!(limits[0].reset_at.is_some());
+    }
+
+    #[test]
+    fn zai_limits_maps_types_counts_and_details() {
+        let q = json!({"level": "max", "limits": [
+            {"type": "TOKENS_LIMIT", "percentage": 17, "nextResetTime": 1797079440000i64},
+            {"type": "TIME_LIMIT", "percentage": 56, "currentValue": 2260, "usage": 4000,
+             "remaining": 1740, "nextResetTime": 0,
+             "usageDetails": [{"modelCode": "search-prime", "usage": 1766}]},
+            {"type": "NEW_LIMIT", "percentage": 1},
+        ]});
+        let limits = zai_limits(&q);
+        assert_eq!(
+            kinds(&limits),
+            ["tokens_5h", "mcp_calls_monthly", "new_limit"]
+        );
+        assert!(limits[0].reset_at.is_some());
+        assert!(
+            limits[1].reset_at.is_none(),
+            "a zero reset time means not reported"
+        );
+        assert_eq!(limits[1].used, Some(2260.0));
+        assert_eq!(limits[1].breakdown, [("search-prime".to_string(), 1766.0)]);
+    }
+
+    #[test]
+    fn codex_report_reads_windows_notes_and_extra_limits() {
+        let v = json!({"id": 2, "result": {
+            "rateLimits": {"planType": "plus", "credits": {"hasCredits": false}},
+            "rateLimitsByLimitId": {
+                "codex": {"limitId": "codex",
+                    "primary": {"usedPercent": 84.0, "windowDurationMins": 300,
+                                "resetsAt": 1797081241},
+                    "secondary": {"usedPercent": 13.0, "windowDurationMins": 10080,
+                                  "resetsAt": 1797668041}},
+                "spark": {"limitId": "spark", "limitName": "Spark",
+                    "primary": {"usedPercent": 5.0, "windowDurationMins": 30}},
+            },
+            "rateLimitResetCredits": {"availableCount": 2},
+        }});
+        let r = codex_report(&v).unwrap();
+        assert_eq!(r.plan.as_deref(), Some("plus"));
+        assert_eq!(kinds(&r.limits), ["5h", "weekly", "spark_30m"]);
+        assert_eq!(r.limits[2].label, "Spark (30m)");
+        assert_eq!(r.notes, ["2 free rate limit reset(s) available"]);
+    }
+
+    #[test]
+    fn codex_report_turns_an_rpc_error_into_a_failure() {
+        let err = codex_report(&json!({"id": 2, "error": {"message": "not logged in"}}))
+            .err()
+            .unwrap();
+        assert_eq!(err.code, "api.error");
+        assert!(err.message.contains("not logged in"));
+    }
+
+    #[test]
+    fn codex_window_names_every_length() {
+        for (mins, name) in [
+            (300, "5h"),
+            (10080, "weekly"),
+            (2880, "2d"),
+            (120, "2h"),
+            (30, "30m"),
+            (90, "90m"),
+            (0, "?"),
+        ] {
+            assert_eq!(codex_window(mins), name, "{mins} minutes");
+        }
+    }
+
+    #[test]
+    fn agy_report_reads_groups_and_ignores_unreported_resets() {
+        let stdout = json!({"status": "SUCCESS", "command": {"data": {"groups": [
+            {"name": "Gemini Models", "buckets": [
+                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.0037,
+                 "reset_time": "2026-12-13T20:25:35Z"},
+                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 1.0,
+                 "reset_time": "1970-01-01T00:00:00Z"}]},
+            {"name": "Claude and GPT models", "buckets": [
+                {"window": "weekly", "remaining_fraction": 0.443, "reset_time": ""}]},
+        ]}}})
+        .to_string();
+        let r = agy_report(&out(true, &stdout, "")).unwrap();
+        assert_eq!(
+            kinds(&r.limits),
+            ["gemini-weekly", "gemini-5h", "claude/gpt_weekly"]
+        );
+        assert_eq!(r.limits[2].label, "Claude/GPT (weekly)");
+        assert!(r.limits[1].reset_at.is_none());
+        assert!(r.limits[2].reset_at.is_none());
+        assert!((r.limits[0].used_percent - 99.63).abs() < 0.01);
+    }
+
+    #[test]
+    fn agy_report_reports_bad_output_and_api_errors() {
+        let err = agy_report(&out(false, "not json", "please sign in\n"))
+            .err()
+            .unwrap();
+        assert_eq!(err.code, "api.bad_response");
+        assert!(err.message.contains("please sign in"));
+        let failed = json!({"status": "ERROR", "response": "quota service down"}).to_string();
+        let err = agy_report(&out(true, &failed, "")).err().unwrap();
+        assert_eq!(err.code, "api.error");
+        assert!(err.message.contains("quota service down"));
     }
 
     #[test]

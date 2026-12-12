@@ -100,11 +100,12 @@ Notes:
 
 - The Claude endpoint is internal to Claude Code and may change. It has a
   strict rate limit, so `room` caches the response for 60 seconds in
-  `~/.cache/headroom/`. On HTTP 429, it shows cached data up to 6 hours
-  old, with a note.
-- If the Claude token has expired, `room` runs `claude auth status` once.
-  Claude Code then refreshes its own login. This call makes no model
-  request. If the refresh fails, run `claude` or `/login`.
+  `~/.cache/headroom/`, one file for each account. On HTTP 429, it shows
+  cached data up to 6 hours old, with a note.
+- If the Claude token has expired or expires within 5 minutes, `room`
+  runs `claude auth status` once. Claude Code then refreshes its own
+  login. This call makes no model request. If the refresh fails, run
+  `claude` or `/login`.
 - On macOS, Claude Code keeps its login in the Keychain item
   `Claude Code-credentials`. When there is no credentials file, `room`
   reads that item with `/usr/bin/security`. The first time, macOS can ask

@@ -342,17 +342,36 @@ pub fn http_get(
         }
     };
     let mut attempt = 0;
+    let mut waited = Duration::ZERO;
     loop {
         m.http_requests += 1;
         match once() {
             Err(e) if e.retryable && attempt < max_retries => {
-                std::thread::sleep(Duration::from_millis(500 << attempt));
+                let Some(wait) = retry_wait(attempt, waited) else {
+                    return Err(e);
+                };
+                std::thread::sleep(wait);
+                waited += wait;
                 attempt += 1;
                 m.retries += 1;
             }
             result => return result,
         }
     }
+}
+
+/// The longest wait before one retry.
+const RETRY_WAIT_MAX: Duration = Duration::from_secs(4);
+/// The most time that all retries of one request can spend waiting.
+const RETRY_WAIT_TOTAL: Duration = Duration::from_secs(10);
+
+/// The wait before retry number `attempt` (0 first): 0.5 s, doubled each
+/// time, at most `RETRY_WAIT_MAX`. None when the wait would take the
+/// total past `RETRY_WAIT_TOTAL`.
+pub fn retry_wait(attempt: u32, waited: Duration) -> Option<Duration> {
+    let wait =
+        Duration::from_millis(500u64.saturating_mul(1 << attempt.min(16))).min(RETRY_WAIT_MAX);
+    (waited + wait <= RETRY_WAIT_TOTAL).then_some(wait)
 }
 
 pub fn parse_json(label: &str, body: &str) -> Result<Value, Fail> {
@@ -397,23 +416,9 @@ pub fn run_with_timeout(mut cmd: Command, label: &str, timeout: Duration) -> Res
                 format!("check that {label} is installed and runs"),
             )
         })?;
-    let mut out_pipe = child.stdout.take();
-    let mut err_pipe = child.stderr.take();
-    let out_t = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(p) = out_pipe.as_mut() {
-            let _ = p.read_to_string(&mut s);
-        }
-        s
-    });
-    let err_t = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(p) = err_pipe.as_mut() {
-            let _ = p.read_to_string(&mut s);
-        }
-        s
-    });
     let deadline = Instant::now() + timeout;
+    let stdout = read_pipe(child.stdout.take());
+    let stderr = read_pipe(child.stderr.take());
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
@@ -430,9 +435,130 @@ pub fn run_with_timeout(mut cmd: Command, label: &str, timeout: Duration) -> Res
             }
         }
     };
+    // A helper process that the command started can keep a pipe open after
+    // the command exits. Wait a short time for the end of the output, then
+    // use what has arrived.
+    let grace = Instant::now() + PIPE_GRACE;
     Ok(ProcOut {
         success: status.success(),
-        stdout: out_t.join().unwrap_or_default(),
-        stderr: err_t.join().unwrap_or_default(),
+        stdout: stdout.finish(grace),
+        stderr: stderr.finish(grace),
     })
+}
+
+/// How long to wait for the end of the output after a command exits.
+const PIPE_GRACE: Duration = Duration::from_millis(500);
+
+/// Output that a thread reads from a pipe.
+struct PipeReader {
+    buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+impl PipeReader {
+    /// Wait until the pipe closes or `until`, then return the text so far.
+    fn finish(self, until: Instant) -> String {
+        let _ = self
+            .done
+            .recv_timeout(until.saturating_duration_since(Instant::now()));
+        let buf = self.buf.lock().map(|b| b.clone()).unwrap_or_default();
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+}
+
+fn read_pipe(pipe: Option<impl Read + Send + 'static>) -> PipeReader {
+    let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (tx, done) = std::sync::mpsc::channel();
+    let shared = buf.clone();
+    std::thread::spawn(move || {
+        if let Some(mut p) = pipe {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = p.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut b) = shared.lock() {
+                    b.extend_from_slice(&chunk[..n]);
+                }
+            }
+        }
+        let _ = tx.send(());
+    });
+    PipeReader { buf, done }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_wait_doubles_caps_and_stops_at_the_total() {
+        let ms = |n| Some(Duration::from_millis(n));
+        assert_eq!(retry_wait(0, Duration::ZERO), ms(500));
+        assert_eq!(retry_wait(1, Duration::ZERO), ms(1000));
+        assert_eq!(retry_wait(3, Duration::ZERO), ms(4000));
+        assert_eq!(retry_wait(30, Duration::ZERO), ms(4000));
+        assert_eq!(retry_wait(3, Duration::from_secs(6)), ms(4000));
+        assert_eq!(retry_wait(3, Duration::from_secs(7)), None);
+    }
+
+    fn sh(script: &str) -> Command {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]);
+        cmd
+    }
+
+    #[test]
+    fn run_with_timeout_captures_output_and_status() {
+        let out = run_with_timeout(
+            sh("echo out; echo err >&2; exit 3"),
+            "sh",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(!out.success);
+        assert_eq!(out.stdout, "out\n");
+        assert_eq!(out.stderr, "err\n");
+    }
+
+    #[test]
+    fn run_with_timeout_does_not_wait_for_a_helper_that_keeps_the_pipe() {
+        let started = Instant::now();
+        let out = run_with_timeout(
+            sh("echo done; sleep 5 & exit 0"),
+            "sh",
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert!(out.success);
+        assert_eq!(out.stdout, "done\n");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn run_with_timeout_kills_a_slow_command() {
+        let started = Instant::now();
+        let err = run_with_timeout(sh("sleep 5"), "sh", Duration::from_millis(200))
+            .err()
+            .unwrap();
+        assert_eq!(err.code, "network.timeout");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn mark_blocked_links_limits_in_the_same_group_only() {
+        let mut limits = [
+            Limit::new("weekly", "Weekly", "weekly", 100.0, None).in_group("a"),
+            Limit::new("5h", "5h", "5h", 0.0, None).in_group("a"),
+            Limit::new("other", "Other", "5h", 0.0, None).in_group("b"),
+            Limit::new("loose", "Loose", "5h", 0.0, None),
+        ];
+        mark_blocked(&mut limits);
+        let blocked: Vec<_> = limits.iter().map(|l| l.blocked_by.as_deref()).collect();
+        assert_eq!(blocked, [None, Some("weekly"), None, None]);
+    }
 }

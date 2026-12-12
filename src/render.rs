@@ -248,6 +248,7 @@ fn fmt_duration(secs: i64) -> String {
     }
     let (d, h, m) = (secs / 86_400, secs % 86_400 / 3600, secs % 3600 / 60);
     match (d, h) {
+        (0, 0) if m == 0 => "<1m".into(),
         (0, 0) => format!("{m}m"),
         (0, _) => format!("{h}h {m:02}m"),
         _ => format!("{d}d {h}h"),
@@ -699,10 +700,16 @@ pub fn print_text(st: &Style, message: &str) {
 
 /// Show a path under the home directory as `~/…`.
 pub fn tilde(path: &str) -> String {
-    match std::env::var("HOME") {
-        Ok(home) if !home.is_empty() && path.starts_with(&home) => {
-            format!("~{}", &path[home.len()..])
-        }
+    tilde_in(path, &std::env::var("HOME").unwrap_or_default())
+}
+
+fn tilde_in(path: &str, home: &str) -> String {
+    let home = home.trim_end_matches('/');
+    if home.is_empty() {
+        return path.to_string();
+    }
+    match path.strip_prefix(home) {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
         _ => path.to_string(),
     }
 }
@@ -850,6 +857,32 @@ mod tests {
     use super::*;
     use crate::common::{Ctx, Limit, mark_blocked};
     use serde_json::json;
+
+    #[test]
+    fn tilde_shortens_only_paths_inside_home() {
+        assert_eq!(tilde_in("/home/a/.config/x", "/home/a"), "~/.config/x");
+        assert_eq!(tilde_in("/home/a", "/home/a/"), "~");
+        assert_eq!(tilde_in("/home/ab/x", "/home/a"), "/home/ab/x");
+        assert_eq!(tilde_in("/etc/x", ""), "/etc/x");
+    }
+
+    #[test]
+    fn fmt_duration_uses_the_two_largest_units() {
+        assert_eq!(fmt_duration(0), "now");
+        assert_eq!(fmt_duration(59), "<1m");
+        assert_eq!(fmt_duration(29 * 60), "29m");
+        assert_eq!(fmt_duration(3 * 3600 + 5 * 60), "3h 05m");
+        assert_eq!(fmt_duration(2 * 86_400 + 7 * 3600), "2d 7h");
+    }
+
+    #[test]
+    fn wrap_keeps_lines_inside_the_width() {
+        let text = "a long hint with /a/very/long/path/that/does/not/fit/on/one/line";
+        for width in [20, 30, 49] {
+            let lines = wrap(text, width, "  hint: ", "        ");
+            assert!(lines.iter().all(|l| cells(l) <= width), "{lines:?}");
+        }
+    }
 
     #[test]
     fn status_keeps_blockers_resets_and_freshness_at_narrow_widths() {

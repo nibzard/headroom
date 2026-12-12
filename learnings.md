@@ -9,8 +9,9 @@ status and help findings from the sample terminal output.
   hourly series instead.
 - z.ai auth errors come back as HTTP 200 with a body `code` (401, 1001).
 - The Claude usage endpoint (`/api/oauth/usage`) has a strict rate limit.
-  The CLI caches the response (`~/.cache/headroom/claude-usage.json`),
-  reuses it for 60 s, and on 429 shows cached data up to 6 h old.
+  The CLI caches the response for each account
+  (`~/.cache/headroom/claude-usage-<accountUuid>.json`), reuses it for
+  60 s, and on 429 shows cached data up to 6 h old.
 - Claude Code on macOS keeps its login in the Keychain item
   `Claude Code-credentials`, not in `~/.claude/.credentials.json`.
   `security find-generic-password -s <item>` (no `-w`) checks that the
@@ -48,7 +49,9 @@ status and help findings from the sample terminal output.
   refresh rotates both tokens, and the old refresh token stops working.
   On an expired Claude token, run `claude auth status --json`. It
   refreshes the login without a model call (verified with Claude Code
-  2.1.331, 2026-12-12). Then read the file again.
+  2.1.331, 2026-12-12). Then read the file again. room also refreshes a
+  token with less than 5 minutes left, but fails only when the token
+  has really expired.
 - Do not test a real refresh against a copy of the credentials. It
   rotates the refresh token and signs out the real login. Use a fake
   `claude` script on `PATH` that edits `expiresAt` in a temporary
@@ -62,3 +65,12 @@ status and help findings from the sample terminal output.
   a matching `.sha256` file for each supported target.
 - Z.ai details group usage by model, hour, and tool. A dashboard export
   may report daily usage by key. See the [per-key usage research](/notes/2026-12-11-zai-per-key-usage.md).
+- `run_with_timeout` reads pipes in threads and waits only 500 ms for
+  them after the command exits. A helper process that the command
+  starts can keep a pipe open long after the command itself is done.
+- HTTP retries wait 0.5 s, doubled each time, at most 4 s per wait and
+  10 s in total, whatever `--max-retries` says.
+- Provider parsers (`zai_limits`, `claude_limits`, `codex_report`,
+  `agy_report`) are pure functions. Test them with trimmed real
+  responses. CI runs fmt, clippy with `-D warnings`, and tests on Linux
+  and macOS.

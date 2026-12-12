@@ -324,6 +324,12 @@ fn resolve_providers(flag: Option<&str>) -> Result<(Vec<&'static str>, bool), Fa
     let Some((list, src)) = setting(flag, "HEADROOM_PROVIDERS", "providers")? else {
         return Ok((providers::ALL.to_vec(), false));
     };
+    parse_provider_list(&list, src)
+}
+
+/// Parse a comma-separated provider list. Returns the ids and whether the
+/// list names providers (true) or asks for all of them (false).
+fn parse_provider_list(list: &str, src: &str) -> Result<(Vec<&'static str>, bool), Fail> {
     let mut ids = vec![];
     for name in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let id = match name {
@@ -346,6 +352,14 @@ fn resolve_providers(flag: Option<&str>) -> Result<(Vec<&'static str>, bool), Fa
         if !ids.contains(id) {
             ids.push(*id);
         }
+    }
+    if ids.is_empty() {
+        return Err(Fail::new(
+            "input.no_providers",
+            format!("the provider list is empty (from {src})"),
+            false,
+            "name at least one provider: zai, claude, codex, agy, or all",
+        ));
     }
     let explicit = !list.split(',').any(|s| s.trim() == "all");
     Ok((ids, explicit))
@@ -802,4 +816,84 @@ fn main() {
         }
     }
     std::process::exit(exit);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(s: &str) -> Vec<String> {
+        s.split_whitespace().map(String::from).collect()
+    }
+
+    fn parse(s: &str) -> Result<Args, Fail> {
+        parse_args(&argv(s), Output::Json)
+    }
+
+    #[test]
+    fn parse_provider_list_accepts_aliases_and_all() {
+        let (ids, explicit) = parse_provider_list("z.ai, codex,codex,antigravity", "flag").unwrap();
+        assert_eq!(ids, ["zai", "codex", "agy"]);
+        assert!(explicit);
+        let (ids, explicit) = parse_provider_list("codex,all", "flag").unwrap();
+        assert_eq!(ids, providers::ALL);
+        assert!(!explicit);
+    }
+
+    #[test]
+    fn parse_provider_list_rejects_unknown_and_empty_lists() {
+        let err = parse_provider_list("codex,gpt", "env").err().unwrap();
+        assert_eq!(err.code, "input.unknown_provider");
+        assert!(err.message.contains("'gpt' (from env)"));
+        for list in ["", " , "] {
+            let err = parse_provider_list(list, "flag").err().unwrap();
+            assert_eq!(err.code, "input.no_providers");
+        }
+    }
+
+    #[test]
+    fn parse_args_reads_flags_values_and_commands() {
+        let a = parse("doctor -p claude --providers=codex --timeout-ms 500 -s").unwrap();
+        assert!(matches!(a.cmd, Cmd::Doctor));
+        assert_eq!(a.providers.as_deref(), Some("claude,codex"));
+        assert_eq!(a.timeout_ms, 500);
+        assert!(a.layout == Layout::Short);
+
+        let a = parse("-d").unwrap();
+        assert!(matches!(a.cmd, Cmd::Status));
+        assert!(a.layout == Layout::Full, "details turn on the full view");
+
+        let a = parse("set-tz Europe/Zagreb").unwrap();
+        assert!(matches!(a.cmd, Cmd::SetTz(ref n) if n == "Europe/Zagreb"));
+    }
+
+    #[test]
+    fn parse_args_rejects_bad_input() {
+        for (args, what) in [
+            ("--bogus", "unknown argument"),
+            ("--hours", "needs a value"),
+            ("--hours 0", "allowed range"),
+            ("--width abc", "allowed range"),
+            ("-o yaml", "text or json"),
+            ("set-tz", "set-tz needs"),
+        ] {
+            let err = parse(args).err().unwrap();
+            assert_eq!(err.code, "input.bad_argument", "{args}");
+            assert!(err.message.contains(what), "{args}: {}", err.message);
+        }
+    }
+
+    #[test]
+    fn detect_output_honors_the_last_flag() {
+        assert!(detect_output(&argv("--json -o text")) == Output::Text);
+        assert!(detect_output(&argv("-o text --output=json")) == Output::Json);
+    }
+
+    #[test]
+    fn config_get_trims_quotes_and_skips_empty_values() {
+        let text = "# tz = Asia/Tokyo\ntz = \"Europe/Zagreb\"\nproviders =\n";
+        assert_eq!(config_get(text, "tz").as_deref(), Some("Europe/Zagreb"));
+        assert_eq!(config_get(text, "providers"), None);
+        assert_eq!(config_get(text, "missing"), None);
+    }
 }

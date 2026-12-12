@@ -1,8 +1,8 @@
 //! Shared types and helpers: errors, metrics, limits, time, HTTP, processes.
 
 use jiff::tz::TimeZone;
-use jiff::{civil, Timestamp, ZonedDateTime};
-use serde_json::{json, Value};
+use jiff::{Timestamp, ZonedDateTime, civil};
+use serde_json::{Value, json};
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -239,7 +239,11 @@ pub fn tz_name(tz: &TimeZone) -> String {
 /// Parse a time such as "2026-12-10 14:00" in `from` and convert it to `to`.
 pub fn civil_to_zone(s: &str, from: &TimeZone, to: &TimeZone) -> Option<ZonedDateTime> {
     let dt = civil::DateTime::strptime("%Y-%m-%d %H:%M", s).ok()?;
-    Some(dt.to_zoned_datetime(from.clone()).ok()?.with_time_zone(to.clone()))
+    Some(
+        dt.to_zoned_datetime(from.clone())
+            .ok()?
+            .with_time_zone(to.clone()),
+    )
 }
 
 /// Treat zero or pre-2000 timestamps as "not reported".
@@ -269,15 +273,30 @@ fn net_fail(label: &str, e: ureq::Error) -> Fail {
     use ureq::Error as E;
     let msg = format!("{label}: {e}");
     match e {
-        E::Timeout(_) => Fail::new("network.timeout", msg, true, "retry later or raise --timeout-ms"),
-        E::HostNotFound => Fail::new("network.dns", msg, true, "check the network connection and DNS"),
+        E::Timeout(_) => Fail::new(
+            "network.timeout",
+            msg,
+            true,
+            "retry later or raise --timeout-ms",
+        ),
+        E::HostNotFound => Fail::new(
+            "network.dns",
+            msg,
+            true,
+            "check the network connection and DNS",
+        ),
         E::ConnectionFailed | E::Io(_) => Fail::new(
             "network.connection",
             msg,
             true,
             "check the network connection and retry",
         ),
-        _ => Fail::new("network.request", msg, false, "check TLS, proxy, and network settings"),
+        _ => Fail::new(
+            "network.request",
+            msg,
+            false,
+            "check TLS, proxy, and network settings",
+        ),
     }
 }
 
@@ -302,9 +321,17 @@ pub fn http_get(
         }
         let mut resp = req.call().map_err(|e| net_fail(label, e))?;
         let status = resp.status().as_u16();
-        let body = resp.body_mut().read_to_string().map_err(|e| net_fail(label, e))?;
+        let body = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| net_fail(label, e))?;
         match status {
-            429 => Err(Fail::new("api.rate_limited", format!("{label}: HTTP 429"), true, "wait and retry")),
+            429 => Err(Fail::new(
+                "api.rate_limited",
+                format!("{label}: HTTP 429"),
+                true,
+                "wait and retry",
+            )),
             500..=599 => Err(Fail::new(
                 "api.server_error",
                 format!("{label}: HTTP {status}"),

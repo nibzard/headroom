@@ -9,8 +9,8 @@ mod providers;
 mod render;
 
 use common::*;
-use jiff::tz::TimeZone;
 use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use render::Style;
 use serde_json::{Value, json};
 use std::io::{IsTerminal, Write};
@@ -130,7 +130,11 @@ fn detect_output(argv: &[String]) -> Output {
         }
     }
     found
-        .or_else(|| std::env::var("HEADROOM_OUTPUT").ok().and_then(|v| parse_output(&v)))
+        .or_else(|| {
+            std::env::var("HEADROOM_OUTPUT")
+                .ok()
+                .and_then(|v| parse_output(&v))
+        })
         .unwrap_or(if std::io::stdout().is_terminal() {
             Output::Text
         } else {
@@ -147,7 +151,11 @@ fn parse_num<T: std::str::FromStr + PartialOrd>(
     v.parse::<T>()
         .ok()
         .filter(|n| *n >= min && *n <= max)
-        .ok_or_else(|| bad_arg(format!("{flag}: '{v}' is not a number in the allowed range")))
+        .ok_or_else(|| {
+            bad_arg(format!(
+                "{flag}: '{v}' is not a number in the allowed range"
+            ))
+        })
 }
 
 fn parse_args(argv: &[String], output: Output) -> Result<Args, Fail> {

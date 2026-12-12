@@ -6,7 +6,7 @@
 use crate::common::*;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -47,7 +47,9 @@ pub fn unavailable(id: &str) -> Option<String> {
         "codex" => which("codex")
             .is_none()
             .then(|| "codex is not on PATH".to_string()),
-        "agy" => which("agy").is_none().then(|| "agy is not on PATH".to_string()),
+        "agy" => which("agy")
+            .is_none()
+            .then(|| "agy is not on PATH".to_string()),
         _ => Some("unknown provider".into()),
     }
 }
@@ -147,9 +149,13 @@ fn zai(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
             let pct = f(&l["percentage"]);
             let mut lim = match l["type"].as_str() {
                 Some("TOKENS_LIMIT") => Limit::new("tokens_5h", "Tokens (5h)", "5h", pct, reset),
-                Some("TIME_LIMIT") => {
-                    Limit::new("mcp_calls_monthly", "MCP calls (monthly)", "monthly", pct, reset)
-                }
+                Some("TIME_LIMIT") => Limit::new(
+                    "mcp_calls_monthly",
+                    "MCP calls (monthly)",
+                    "monthly",
+                    pct,
+                    reset,
+                ),
                 other => {
                     let t = other.unwrap_or("unknown").to_lowercase();
                     Limit::new(t.clone(), t, "unknown", pct, reset)
@@ -159,7 +165,12 @@ fn zai(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
             lim.limit = l["usage"].as_f64();
             lim.remaining = l["remaining"].as_f64();
             lim.breakdown = arr(&l["usageDetails"])
-                .map(|d| (d["modelCode"].as_str().unwrap_or("?").to_string(), f(&d["usage"])))
+                .map(|d| {
+                    (
+                        d["modelCode"].as_str().unwrap_or("?").to_string(),
+                        f(&d["usage"]),
+                    )
+                })
                 .collect();
             lim
         })
@@ -182,7 +193,12 @@ fn zai(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
 /// Model and tool usage over the last `ctx.hours` hours.
 fn zai_details(agent: &ureq::Agent, key: &str, ctx: &Ctx, m: &mut Metrics) -> Result<Value, Fail> {
     let server = TimeZone::get(ZAI_SERVER_TZ).map_err(|e| {
-        Fail::new("internal.tzdb", format!("missing {ZAI_SERVER_TZ}: {e}"), false, "install tzdata")
+        Fail::new(
+            "internal.tzdb",
+            format!("missing {ZAI_SERVER_TZ}: {e}"),
+            false,
+            "install tzdata",
+        )
     })?;
     let start = ctx.now - SignedDuration::from_hours(ctx.hours);
     let fmt_server = |ts: Timestamp| {
@@ -287,7 +303,9 @@ impl ClaudeCreds {
 fn claude_credentials() -> Option<ClaudeCreds> {
     let path = claude_credentials_path();
     let is_file = path.is_file();
-    claude_source(path, is_file, || cfg!(target_os = "macos") && keychain_has_item())
+    claude_source(path, is_file, || {
+        cfg!(target_os = "macos") && keychain_has_item()
+    })
 }
 
 fn claude_source(
@@ -337,7 +355,12 @@ fn claude_read_login(
     relogin: &str,
 ) -> Result<(Value, String, bool), Fail> {
     let src = claude_credentials().ok_or_else(|| {
-        Fail::new("setup.not_configured", "no Claude Code login found", false, relogin)
+        Fail::new(
+            "setup.not_configured",
+            "no Claude Code login found",
+            false,
+            relogin,
+        )
     })?;
     let text = match &src {
         ClaudeCreds::File(path) => std::fs::read_to_string(path).map_err(|e| {
@@ -389,14 +412,16 @@ fn claude_read_login(
 fn claude_refresh(ctx: &Ctx, m: &mut Metrics) {
     let bin = which("claude").unwrap_or_else(|| "claude".into());
     let mut cmd = Command::new(bin);
-    cmd.args(["auth", "status", "--json"]).current_dir(std::env::temp_dir());
+    cmd.args(["auth", "status", "--json"])
+        .current_dir(std::env::temp_dir());
     m.subprocesses += 1;
     let timeout = Duration::from_millis(ctx.timeout_ms.max(15_000));
     let _ = run_with_timeout(cmd, "claude auth status", timeout);
 }
 
 fn claude(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
-    let relogin = "run `claude auth status` or `claude` to refresh the login (or /login), then retry";
+    let relogin =
+        "run `claude auth status` or `claude` to refresh the login (or /login), then retry";
     let (mut oauth, mut token, mut expired) = claude_read_login(ctx, m, relogin)?;
     let mut notes = Vec::new();
     if expired {
@@ -428,14 +453,23 @@ fn claude(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
         ("five_hour", "session_5h", "Session (5h)", "5h"),
         ("seven_day", "weekly", "Weekly (all models)", "weekly"),
         ("seven_day_opus", "weekly_opus", "Weekly (Opus)", "weekly"),
-        ("seven_day_sonnet", "weekly_sonnet", "Weekly (Sonnet)", "weekly"),
+        (
+            "seven_day_sonnet",
+            "weekly_sonnet",
+            "Weekly (Sonnet)",
+            "weekly",
+        ),
     ];
     let limits = windows
         .iter()
         .filter_map(|(key, kind, label, window)| {
             let w = &v[*key];
-            let pct = w["utilization_precise"].as_f64().or(w["utilization"].as_f64())?;
-            let reset = w["resets_at"].as_str().and_then(|s| s.parse::<Timestamp>().ok());
+            let pct = w["utilization_precise"]
+                .as_f64()
+                .or(w["utilization"].as_f64())?;
+            let reset = w["resets_at"]
+                .as_str()
+                .and_then(|s| s.parse::<Timestamp>().ok());
             let lim = Limit::new(*kind, *label, *window, pct, reset);
             // The session and all-model weekly limits gate every model.
             Some(match *key {
@@ -520,28 +554,36 @@ fn claude_usage(
     let now = ctx.now.as_second();
     let cached = read_cache(CACHE, now);
     if let Some((body, age)) = &cached
-        && *age < CLAUDE_CACHE_FRESH_SECS {
-        return Ok((body.clone(), Some(CacheInfo { age_seconds: *age, stale: false })));
-        }
+        && *age < CLAUDE_CACHE_FRESH_SECS
+    {
+        return Ok((
+            body.clone(),
+            Some(CacheInfo {
+                age_seconds: *age,
+                stale: false,
+            }),
+        ));
+    }
 
     let agent = http_agent(ctx.timeout_ms);
     let url = "https://api.anthropic.com/api/oauth/usage";
     // No retries: retrying makes the rate limit worse.
-    let result = http_get(&agent, url, headers, &[], 0, m).and_then(|(status, body)| match status {
-        200 => parse_json("Claude usage API", &body),
-        401 | 403 => Err(Fail::new(
-            "auth.invalid_key",
-            format!("Claude usage API rejected the login token (HTTP {status})"),
-            false,
-            relogin,
-        )),
-        _ => Err(Fail::new(
-            "api.http_status",
-            format!("Claude usage API: HTTP {status}"),
-            false,
-            "the endpoint is internal to Claude Code and may have changed",
-        )),
-    });
+    let result =
+        http_get(&agent, url, headers, &[], 0, m).and_then(|(status, body)| match status {
+            200 => parse_json("Claude usage API", &body),
+            401 | 403 => Err(Fail::new(
+                "auth.invalid_key",
+                format!("Claude usage API rejected the login token (HTTP {status})"),
+                false,
+                relogin,
+            )),
+            _ => Err(Fail::new(
+                "api.http_status",
+                format!("Claude usage API: HTTP {status}"),
+                false,
+                "the endpoint is internal to Claude Code and may have changed",
+            )),
+        });
     match result {
         Ok(v) => {
             write_cache(CACHE, now, &v);
@@ -550,7 +592,10 @@ fn claude_usage(
         Err(e) if e.code == "api.rate_limited" => match cached {
             Some((body, age)) if age < CLAUDE_CACHE_STALE_SECS => Ok((
                 body,
-                Some(CacheInfo { age_seconds: age, stale: true }),
+                Some(CacheInfo {
+                    age_seconds: age,
+                    stale: true,
+                }),
             )),
             _ => Err(Fail {
                 hint: "the Claude usage API is rate limited; wait a few minutes and retry".into(),
@@ -615,17 +660,21 @@ fn codex(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
         match rx.recv_timeout(left) {
             Ok(line) => {
                 if let Ok(v) = serde_json::from_str::<Value>(&line)
-                    && v["id"] == json!(2) {
-                        break Ok(v);
-                    }
+                    && v["id"] == json!(2)
+                {
+                    break Ok(v);
+                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 break Err(Fail::new(
                     "network.timeout",
-                    format!("codex app-server did not answer within {} ms", ctx.timeout_ms),
+                    format!(
+                        "codex app-server did not answer within {} ms",
+                        ctx.timeout_ms
+                    ),
                     true,
                     "retry later or raise --timeout-ms",
-                ))
+                ));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 break Err(Fail::new(
@@ -633,7 +682,7 @@ fn codex(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
                     "codex app-server exited before it answered",
                     true,
                     "run `codex app-server` by hand to see the error",
-                ))
+                ));
             }
         }
     };
@@ -662,7 +711,9 @@ fn codex(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
         let name = rl["limitName"].as_str().unwrap_or(id);
         for key in ["primary", "secondary"] {
             let w = &rl[key];
-            let Some(pct) = w["usedPercent"].as_f64() else { continue };
+            let Some(pct) = w["usedPercent"].as_f64() else {
+                continue;
+            };
             let mins = w["windowDurationMins"].as_i64().unwrap_or(0);
             let window = match mins {
                 300 => "5h".to_string(),
@@ -674,7 +725,13 @@ fn codex(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
                 .as_i64()
                 .and_then(|s| Timestamp::from_second(s).ok())
                 .and_then(plausible);
-            let title = |w: &str| if w == "weekly" { "Weekly".to_string() } else { w.to_string() };
+            let title = |w: &str| {
+                if w == "weekly" {
+                    "Weekly".to_string()
+                } else {
+                    w.to_string()
+                }
+            };
             let (kind, label) = if id == "codex" {
                 (window.clone(), title(&window))
             } else {
@@ -688,13 +745,18 @@ fn codex(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
     if r["ordinaryUsageAllowed"].as_bool() == Some(false) {
         notes.push("usage is currently blocked".to_string());
     }
-    let resets = r["rateLimitResetCredits"]["availableCount"].as_i64().unwrap_or(0);
+    let resets = r["rateLimitResetCredits"]["availableCount"]
+        .as_i64()
+        .unwrap_or(0);
     if resets > 0 {
         notes.push(format!("{resets} free rate limit reset(s) available"));
     }
     let credits = &r["rateLimits"]["credits"];
     if credits["hasCredits"].as_bool() == Some(true) {
-        notes.push(format!("credits balance {}", credits["balance"].as_str().unwrap_or("?")));
+        notes.push(format!(
+            "credits balance {}",
+            credits["balance"].as_str().unwrap_or("?")
+        ));
     }
     Ok(Report {
         plan: r["rateLimits"]["planType"].as_str().map(String::from),
@@ -710,7 +772,8 @@ fn codex(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
 fn agy(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
     let bin = which("agy").unwrap_or_else(|| "agy".into());
     let mut cmd = Command::new(bin);
-    cmd.args(["usage", "--json"]).current_dir(std::env::temp_dir());
+    cmd.args(["usage", "--json"])
+        .current_dir(std::env::temp_dir());
     m.subprocesses += 1;
     let out = run_with_timeout(cmd, "agy usage", Duration::from_millis(ctx.timeout_ms))?;
     let v = serde_json::from_str::<Value>(out.stdout.trim()).map_err(|e| {
@@ -743,18 +806,27 @@ fn agy(ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fail> {
             .trim_end_matches(" models")
             .replace(" and ", "/");
         for b in arr(&g["buckets"]) {
-            let Some(rem) = b["remaining_fraction"].as_f64() else { continue };
+            let Some(rem) = b["remaining_fraction"].as_f64() else {
+                continue;
+            };
             let window = b["window"].as_str().unwrap_or("?").to_string();
             let reset = b["reset_time"]
                 .as_str()
                 .and_then(|s| s.parse::<Timestamp>().ok())
                 .and_then(plausible);
-            let kind = b["id"].as_str().map(String::from).unwrap_or_else(|| {
-                format!("{}_{window}", short.to_lowercase().replace(' ', "_"))
-            });
+            let kind = b["id"]
+                .as_str()
+                .map(String::from)
+                .unwrap_or_else(|| format!("{}_{window}", short.to_lowercase().replace(' ', "_")));
             limits.push(
-                Limit::new(kind, format!("{short} ({window})"), window, (1.0 - rem) * 100.0, reset)
-                    .in_group(group),
+                Limit::new(
+                    kind,
+                    format!("{short} ({window})"),
+                    window,
+                    (1.0 - rem) * 100.0,
+                    reset,
+                )
+                .in_group(group),
             );
         }
     }
@@ -772,7 +844,11 @@ mod tests {
     use super::*;
 
     fn out(success: bool, stdout: &str, stderr: &str) -> ProcOut {
-        ProcOut { success, stdout: stdout.into(), stderr: stderr.into() }
+        ProcOut {
+            success,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        }
     }
 
     #[test]
@@ -785,7 +861,10 @@ mod tests {
     #[test]
     fn claude_source_uses_the_keychain_when_the_file_is_missing() {
         let path = PathBuf::from("/x/.credentials.json");
-        assert_eq!(claude_source(path.clone(), false, || true), Some(ClaudeCreds::Keychain));
+        assert_eq!(
+            claude_source(path.clone(), false, || true),
+            Some(ClaudeCreds::Keychain)
+        );
         assert_eq!(claude_source(path, false, || false), None);
     }
 
@@ -797,8 +876,12 @@ mod tests {
 
     #[test]
     fn keychain_secret_reports_a_denied_or_failed_read() {
-        let err = keychain_secret(out(false, "", "security: The user canceled the operation.\n"))
-            .unwrap_err();
+        let err = keychain_secret(out(
+            false,
+            "",
+            "security: The user canceled the operation.\n",
+        ))
+        .unwrap_err();
         assert_eq!(err.code, "auth.keychain_read");
         assert!(err.message.contains("user canceled"), "{}", err.message);
         let err = keychain_secret(out(true, "  \n", "")).unwrap_err();

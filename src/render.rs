@@ -4,7 +4,7 @@
 //! Status rows keep reset times visible on narrow terminals and add detail
 //! when there is room.
 
-use crate::common::{arr, f, Fail};
+use crate::common::{Fail, arr, f};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
 use serde_json::Value;
@@ -220,7 +220,13 @@ fn fit(mut parts: Vec<Part>, width: usize) -> String {
     let join = |ps: &[Part]| {
         ps.iter()
             .enumerate()
-            .map(|(i, p)| if i == 0 { p.text.clone() } else { format!("{}{}", p.glue, p.text) })
+            .map(|(i, p)| {
+                if i == 0 {
+                    p.text.clone()
+                } else {
+                    format!("{}{}", p.glue, p.text)
+                }
+            })
             .collect::<String>()
     };
     while parts.len() > 1 && cells(&join(&parts)) > width {
@@ -456,9 +462,10 @@ fn render_limit(
     short: bool,
 ) {
     let label = limit_label(l);
-    let blocker = l["blocked_by"]
-        .as_str()
-        .and_then(|kind| all.iter().find(|other| other["kind"].as_str() == Some(kind)));
+    let blocker = l["blocked_by"].as_str().and_then(|kind| {
+        all.iter()
+            .find(|other| other["kind"].as_str() == Some(kind))
+    });
     let left = f(&l["remaining_percent"]);
     let exhausted = l["exhausted"].as_bool() == Some(true);
     let idle = l["active"].as_bool() == Some(false);
@@ -466,12 +473,19 @@ fn render_limit(
         (st.red("Exhausted"), reset_text(l, now, false))
     } else if let Some(b) = blocker {
         let window = b["window"].as_str().unwrap_or("other limit");
-        (st.red(&format!("Blocked by {window}")), reset_text(b, now, true))
+        (
+            st.red(&format!("Blocked by {window}")),
+            reset_text(b, now, true),
+        )
     } else {
         let precision = usize::from(left > 0.0 && left <= 0.5);
         (
             st.level(left, &format!("{left:.precision$}% left")),
-            if idle { "window idle".into() } else { reset_text(l, now, false) },
+            if idle {
+                "window idle".into()
+            } else {
+                reset_text(l, now, false)
+            },
         )
     };
     let required = format!("{amount}  {}", st.dim(&timing));
@@ -488,7 +502,11 @@ fn render_limit(
                 st.dim(&format!("{}/{}", f(&l["used"]), f(&l["limit"]))),
             ));
         }
-        let reset = if exhausted { l } else { blocker.copied().unwrap_or(l) };
+        let reset = if exhausted {
+            l
+        } else {
+            blocker.copied().unwrap_or(l)
+        };
         if (!idle || blocker.is_some())
             && let Some(secs) = reset["reset_in_seconds"].as_i64().filter(|&s| s > 0)
         {
@@ -520,7 +538,9 @@ fn render_limit(
             .collect::<Vec<_>>()
             .join(" · ");
         if !breakdown.is_empty() {
-            print_wrapped(lines, &breakdown, st.width - 4, "    ", "    ", |s| st.dim(s));
+            print_wrapped(lines, &breakdown, st.width - 4, "    ", "    ", |s| {
+                st.dim(s)
+            });
         }
     }
 }
@@ -528,7 +548,11 @@ fn render_limit(
 fn render_zai_details(o: &mut Vec<String>, st: &Style, d: &Value, tz: &TimeZone) {
     let hours = d["window"]["hours"].as_i64().unwrap_or(0);
     let md = &d["models"];
-    let calls = format!("  {} calls {}", st.dim(&format!("last {hours}h:")), st.bold(&human(f(&md["calls"]))));
+    let calls = format!(
+        "  {} calls {}",
+        st.dim(&format!("last {hours}h:")),
+        st.bold(&human(f(&md["calls"])))
+    );
     let tokens = format!("tokens {}", st.bold(&human(f(&md["tokens"]))));
     if cells(&calls) + 3 + cells(&tokens) <= st.width {
         o.push(format!("{calls}   {tokens}"));
@@ -541,7 +565,11 @@ fn render_zai_details(o: &mut Vec<String>, st: &Style, d: &Value, tz: &TimeZone)
         let tokens: Vec<f64> = hourly.iter().map(|h| f(&h["tokens"])).collect();
         let peak = tokens.iter().cloned().fold(0.0, f64::max);
         let (line, per) = sparkline(&tokens, st.width.saturating_sub(14).min(72));
-        let label = if per == 1 { "tokens/h".to_string() } else { format!("tokens/{per}h") };
+        let label = if per == 1 {
+            "tokens/h".to_string()
+        } else {
+            format!("tokens/{per}h")
+        };
         let spark = format!("  {label} {}", st.cyan(&line));
         let peak = st.dim(&format!("peak {}/h", human(peak)));
         if cells(&spark) + 2 + cells(&peak) <= st.width {
@@ -550,7 +578,11 @@ fn render_zai_details(o: &mut Vec<String>, st: &Style, d: &Value, tz: &TimeZone)
             o.push(spark.to_string());
             o.push(format!("  {peak}"));
         }
-        let fmt = if st.width >= 50 { "%Y-%m-%d %H:%M %Z" } else { "%d %b %H:%M" };
+        let fmt = if st.width >= 50 {
+            "%Y-%m-%d %H:%M %Z"
+        } else {
+            "%d %b %H:%M"
+        };
         o.push(format!(
             "  {}",
             st.dim(&format!(
@@ -575,7 +607,11 @@ fn render_zai_details(o: &mut Vec<String>, st: &Style, d: &Value, tz: &TimeZone)
         let bar = if bar_w == 0 {
             String::new()
         } else {
-            format!("{}{} ", st.cyan(&"▇".repeat(filled)), " ".repeat(bar_w - filled))
+            format!(
+                "{}{} ",
+                st.cyan(&"▇".repeat(filled)),
+                " ".repeat(bar_w - filled)
+            )
         };
         o.push(format!(
             "  {:<nw$} {:>9}  {bar}{}",
@@ -644,7 +680,12 @@ pub fn render_error(st: &Style, e: &Fail) {
         e.hint,
         if e.retryable { " (retryable)" } else { "" }
     );
-    for line in wrap(&hint, st.width, &format!("  {} ", st.dim("hint:")), "        ") {
+    for line in wrap(
+        &hint,
+        st.width,
+        &format!("  {} ", st.dim("hint:")),
+        "        ",
+    ) {
         eprintln!("{line}");
     }
 }
@@ -681,8 +722,16 @@ pub fn reflow_help(text: &str, width: usize) -> String {
     enum Item {
         Blank,
         Para(String),
-        Entry { indent: usize, term: String, col: usize, desc: String },
-        Line { indent: usize, text: String },
+        Entry {
+            indent: usize,
+            term: String,
+            col: usize,
+            desc: String,
+        },
+        Line {
+            indent: usize,
+            text: String,
+        },
     }
     let mut items: Vec<Item> = vec![];
     for line in text.lines() {
@@ -723,7 +772,10 @@ pub fn reflow_help(text: &str, width: usize) -> String {
             });
             continue;
         }
-        items.push(Item::Line { indent, text: body.to_string() });
+        items.push(Item::Line {
+            indent,
+            text: body.to_string(),
+        });
     }
 
     // A run is a block of entries that share a description column. Each
@@ -732,9 +784,7 @@ pub fn reflow_help(text: &str, width: usize) -> String {
     // - otherwise stacked: term, then the description indented below.
     let run_stacks = |run: &[Item]| {
         run.iter().any(|it| match it {
-            Item::Entry { col, desc, .. } => {
-                col + desc.chars().count() > width && width < col + 32
-            }
+            Item::Entry { col, desc, .. } => col + desc.chars().count() > width && width < col + 32,
             _ => false,
         })
     };
@@ -744,9 +794,12 @@ pub fn reflow_help(text: &str, width: usize) -> String {
         match &items[i] {
             Item::Blank => out.push(String::new()),
             Item::Para(p) => out.extend(wrap(p, width, "", "")),
-            Item::Line { indent, text } => {
-                out.extend(wrap(text, width, &" ".repeat(*indent), &" ".repeat(indent + 2)))
-            }
+            Item::Line { indent, text } => out.extend(wrap(
+                text,
+                width,
+                &" ".repeat(*indent),
+                &" ".repeat(indent + 2),
+            )),
             Item::Entry { col: run_col, .. } => {
                 let run_col = *run_col;
                 let len = items[i..]
@@ -764,7 +817,15 @@ pub fn reflow_help(text: &str, width: usize) -> String {
                     .min()
                     .unwrap_or(2);
                 for it in run {
-                    let Item::Entry { indent, term, col, desc } = it else { continue };
+                    let Item::Entry {
+                        indent,
+                        term,
+                        col,
+                        desc,
+                    } = it
+                    else {
+                        continue;
+                    };
                     let pad = " ".repeat(*indent);
                     if stacked {
                         out.push(format!("{pad}{term}"));
@@ -803,14 +864,36 @@ mod tests {
         };
         let reset = |time: &str| Some(time.parse::<Timestamp>().unwrap());
         let mut limits = [
-            Limit::new("gemini_weekly", "Gemini (weekly)", "weekly", 100.0,
-                reset("2026-12-13T21:25:00+01:00")).in_group("Gemini"),
-            Limit::new("gemini_5h", "Gemini (5h)", "5h", 0.0,
-                reset("2026-12-11T04:59:00+01:00")).in_group("Gemini"),
-            Limit::new("session_5h", "Session (5h)", "5h", 24.0,
-                reset("2026-12-11T00:01:00+01:00")),
-            Limit::new("weekly", "Weekly", "weekly", 0.0,
-                reset("2026-12-17T23:59:00+01:00")),
+            Limit::new(
+                "gemini_weekly",
+                "Gemini (weekly)",
+                "weekly",
+                100.0,
+                reset("2026-12-13T21:25:00+01:00"),
+            )
+            .in_group("Gemini"),
+            Limit::new(
+                "gemini_5h",
+                "Gemini (5h)",
+                "5h",
+                0.0,
+                reset("2026-12-11T04:59:00+01:00"),
+            )
+            .in_group("Gemini"),
+            Limit::new(
+                "session_5h",
+                "Session (5h)",
+                "5h",
+                24.0,
+                reset("2026-12-11T00:01:00+01:00"),
+            ),
+            Limit::new(
+                "weekly",
+                "Weekly",
+                "weekly",
+                0.0,
+                reset("2026-12-17T23:59:00+01:00"),
+            ),
         ];
         mark_blocked(&mut limits);
         let data = json!({
@@ -827,14 +910,28 @@ mod tests {
                 let style = Style::new(true, width);
                 let now = ctx.now.to_zoned_datetime(tz.clone());
                 let mut lines = vec![status_header(&style, &data, &now, short)];
-                lines.extend(status_provider(&style, &data["providers"][0], &now, &tz, short));
+                lines.extend(status_provider(
+                    &style,
+                    &data["providers"][0],
+                    &now,
+                    &tz,
+                    short,
+                ));
                 assert!(lines.iter().all(|line| cells(line) <= width), "{lines:?}");
                 let output = lines.join("\n");
                 for expected in [
-                    "Exhausted", "Blocked by weekly", "until Sun 21:25",
-                    "76% left", "resets Fri 00:01", "window idle", "cached 25s ago",
+                    "Exhausted",
+                    "Blocked by weekly",
+                    "until Sun 21:25",
+                    "76% left",
+                    "resets Fri 00:01",
+                    "window idle",
+                    "cached 25s ago",
                 ] {
-                    assert!(output.contains(expected), "{expected} missing from {output}");
+                    assert!(
+                        output.contains(expected),
+                        "{expected} missing from {output}"
+                    );
                 }
                 assert!(!output.contains("04:59"));
             }

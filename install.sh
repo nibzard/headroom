@@ -1,20 +1,21 @@
 #!/bin/sh
 set -eu
 
-version=v0.7.2
+version=v0.7.3
 base_url="https://github.com/nibzard/headroom/releases/download/$version"
 install_dir=${ROOM_INSTALL_DIR:-"$HOME/.local/bin"}
 
-if [ "$(uname -s)" != Linux ]; then
-    printf '%s\n' 'Prebuilt binaries are available for Linux. See the README for source installation.' >&2
-    exit 1
-fi
+case "$(uname -s)" in
+    Linux) os=linux ;;
+    Darwin) os=macos ;;
+    *) printf '%s\n' 'Prebuilt binaries are available for Linux and macOS. See the README for source installation.' >&2; exit 1 ;;
+esac
 case "$(uname -m)" in
     x86_64|amd64) arch=x86_64 ;;
     aarch64|arm64) arch=aarch64 ;;
     *) printf '%s\n' 'No binary for this architecture. See the README for source installation.' >&2; exit 1 ;;
 esac
-asset=room-linux-$arch
+asset=room-$os-$arch
 
 case "$install_dir" in
     /*) ;;

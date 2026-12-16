@@ -28,20 +28,25 @@ Antigravity
 
 ## Install
 
-Install a prebuilt binary on Linux (x86-64 or ARM64):
+Install a prebuilt binary on Linux or macOS (x86-64 or ARM64):
 
 ```sh
-curl -fsSL https://github.com/nibzard/headroom/releases/download/v0.7.2/install.sh | sh
+curl -fsSL https://github.com/nibzard/headroom/releases/download/v0.7.3/install.sh | sh
 ```
 
 The installer checks the binary's SHA-256 checksum and installs `room` in
 `~/.local/bin`. Add that directory to your `PATH` if needed. To use a
 different directory, set `ROOM_INSTALL_DIR` for `sh`.
 
+If you download a binary from the releases page in a browser on macOS,
+remove its quarantine flag before you run it:
+`xattr -d com.apple.quarantine room`. The installer download does not set
+the flag.
+
 To build from source, use a stable Rust toolchain:
 
 ```sh
-cargo install --locked --git https://github.com/nibzard/headroom --tag v0.7.2
+cargo install --locked --git https://github.com/nibzard/headroom --tag v0.7.3
 ```
 
 ## Use

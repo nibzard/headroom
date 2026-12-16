@@ -79,3 +79,8 @@ status and help findings from the sample terminal output.
   then copy each binary to a new `target/dist-vX.Y.Z/` with a `.sha256`
   file that holds only the digest. Tag after CI passes on the release
   commit.
+- macOS release build: on an Apple Silicon Mac, `cargo build --release
+  --locked --target {aarch64,x86_64}-apple-darwin --config
+  profile.release.strip=true`. No zigbuild is necessary. The linker
+  signs each binary ad hoc. `curl` does not set the quarantine flag, so
+  `curl | sh` installs run without a Gatekeeper prompt.

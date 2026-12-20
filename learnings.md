@@ -84,3 +84,7 @@ status and help findings from the sample terminal output.
   profile.release.strip=true`. No zigbuild is necessary. The linker
   signs each binary ad hoc. `curl` does not set the quarantine flag, so
   `curl | sh` installs run without a Gatekeeper prompt.
+- The z.ai Anthropic endpoint (`/api/anthropic/v1/messages`) accepts
+  `ZAI_API_KEY` and streams `message_delta` usage with exact output
+  tokens. A quiet baseline for `glm-5.3` is about 75 tok/s decode and
+  0.7 s TTFT. See the [throughput probe](/notes/2026-12-13-zai-throughput-probe.md).

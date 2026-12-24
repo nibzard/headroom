@@ -154,6 +154,35 @@ pub fn mark_blocked(limits: &mut [Limit]) {
     }
 }
 
+/// Keep each group together, in the order the provider reports the groups.
+/// In a group, put the shortest window first.
+pub fn sort_limits(limits: &mut [Limit]) {
+    let mut groups: Vec<Option<String>> = vec![];
+    for l in limits.iter() {
+        if !groups.contains(&l.group) {
+            groups.push(l.group.clone());
+        }
+    }
+    limits.sort_by_key(|l| {
+        let group = groups.iter().position(|g| *g == l.group);
+        (group, window_minutes(&l.window))
+    });
+}
+
+/// The length of a window such as "5h" or "weekly". Unknown windows count
+/// as the longest.
+fn window_minutes(window: &str) -> u64 {
+    match window {
+        "weekly" => return 7 * 1440,
+        "monthly" => return 30 * 1440,
+        _ => {}
+    }
+    [("m", 1), ("h", 60), ("d", 1440)]
+        .iter()
+        .find_map(|(unit, mins)| Some(window.strip_suffix(unit)?.parse::<u64>().ok()? * mins))
+        .unwrap_or(u64::MAX)
+}
+
 impl Limit {
     pub fn new(
         kind: impl Into<String>,
@@ -560,5 +589,27 @@ mod tests {
         mark_blocked(&mut limits);
         let blocked: Vec<_> = limits.iter().map(|l| l.blocked_by.as_deref()).collect();
         assert_eq!(blocked, [None, Some("weekly"), None, None]);
+    }
+
+    #[test]
+    fn sort_limits_puts_short_windows_first_in_each_group() {
+        let limit = |kind: &str, window: &str| Limit::new(kind, kind, window, 0.0, None);
+        let mut limits = vec![
+            limit("b_weekly", "weekly").in_group("b"),
+            limit("b_5h", "5h").in_group("b"),
+            limit("a_weekly", "weekly").in_group("a"),
+            limit("a_30m", "30m").in_group("a"),
+            limit("odd", "unknown"),
+            limit("monthly", "monthly"),
+            limit("2d", "2d"),
+        ];
+        sort_limits(&mut limits);
+        let kinds: Vec<_> = limits.iter().map(|l| l.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "b_5h", "b_weekly", "a_30m", "a_weekly", "2d", "monthly", "odd"
+            ]
+        );
     }
 }

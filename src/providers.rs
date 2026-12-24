@@ -76,6 +76,7 @@ pub fn fetch(id: &'static str, ctx: &Ctx, m: &mut Metrics) -> Result<Report, Fai
     };
     r.map(|mut rep| {
         mark_blocked(&mut rep.limits);
+        sort_limits(&mut rep.limits);
         rep
     })
     .map_err(|e| e.for_provider(id))
@@ -170,7 +171,16 @@ fn zai_limits(q: &Value) -> Vec<Limit> {
                 .and_then(plausible);
             let pct = f(&l["percentage"]);
             let mut lim = match l["type"].as_str() {
-                Some("TOKENS_LIMIT") => Limit::new("tokens_5h", "Tokens (5h)", "5h", pct, reset),
+                Some("TOKENS_LIMIT") => {
+                    let window = zai_window(l);
+                    Limit::new(
+                        format!("tokens_{window}"),
+                        format!("Tokens ({window})"),
+                        window,
+                        pct,
+                        reset,
+                    )
+                }
                 Some("TIME_LIMIT") => Limit::new(
                     "mcp_calls_monthly",
                     "MCP calls (monthly)",
@@ -197,6 +207,18 @@ fn zai_limits(q: &Value) -> Vec<Limit> {
             lim
         })
         .collect()
+}
+
+/// The window name of a z.ai token limit. The API sends a unit code (3 is
+/// hours, 5 is months, 6 is weeks) and a count of units.
+fn zai_window(l: &Value) -> String {
+    match (l["unit"].as_i64(), l["number"].as_i64()) {
+        (None, _) => "5h".into(),
+        (Some(3), Some(n)) => format!("{n}h"),
+        (Some(5), Some(1)) => "monthly".into(),
+        (Some(6), Some(1)) => "weekly".into(),
+        _ => "unknown".into(),
+    }
 }
 
 /// Model and tool usage over the last `ctx.hours` hours.
@@ -978,6 +1000,22 @@ mod tests {
         );
         assert_eq!(limits[1].used, Some(2260.0));
         assert_eq!(limits[1].breakdown, [("search-prime".to_string(), 1766.0)]);
+    }
+
+    #[test]
+    fn zai_limits_reads_the_window_of_each_token_limit() {
+        let q = json!({"limits": [
+            {"type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": 100},
+            {"type": "TOKENS_LIMIT", "unit": 6, "number": 1, "percentage": 80},
+            {"type": "TOKENS_LIMIT", "unit": 99, "number": 1, "percentage": 1},
+        ]});
+        let limits = zai_limits(&q);
+        assert_eq!(
+            kinds(&limits),
+            ["tokens_5h", "tokens_weekly", "tokens_unknown"]
+        );
+        assert_eq!(limits[1].label, "Tokens (weekly)");
+        assert_eq!(limits[1].window, "weekly");
     }
 
     #[test]

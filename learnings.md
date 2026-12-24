@@ -8,6 +8,14 @@ status and help findings from the sample terminal output.
   hourly labels. Its per-model totals ignore the time window. Sum the
   hourly series instead.
 - z.ai auth errors come back as HTTP 200 with a body `code` (401, 1001).
+- z.ai sends one `TOKENS_LIMIT` for each window. Read `unit` and `number`
+  to tell them apart: unit 3 is hours, 5 is months, 6 is weeks (verified
+  against the reset times, 2026-12-24).
+- `sort_limits` puts the shortest window first in each group, for text
+  and JSON. Providers print as they finish, so the text columns have fixed
+  widths.
+- `cargo test` does not rebuild `target/debug/room`. Run `cargo build`
+  before you check the live output.
 - The Claude usage endpoint (`/api/oauth/usage`) has a strict rate limit.
   The CLI caches the response for each account
   (`~/.cache/headroom/claude-usage-<accountUuid>.json`), reuses it for

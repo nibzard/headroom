@@ -12,6 +12,16 @@ use serde_json::Value;
 /// At this width and above, the full view can include bars.
 const WIDE: usize = 100;
 const MIN_WIDTH: usize = 30;
+/// At this width and above, status rows use the same columns for every
+/// provider. Providers print as they finish, so the columns are fixed.
+const TABLE: usize = 60;
+/// Fits "Claude/GPT Weekly".
+const LABEL_COL: usize = 17;
+/// Fits "Exhausted" and "100% left".
+const AMOUNT_COL: usize = 9;
+const BAR_COL: usize = 12;
+/// Fits "resets 23 Jan 13:09".
+const TIMING_COL: usize = 19;
 
 pub struct Style {
     pub color: bool,
@@ -269,7 +279,12 @@ fn human(n: f64) -> String {
 }
 
 fn bar(st: &Style, pct: f64, width: usize) -> String {
-    let filled = ((pct.clamp(0.0, 100.0) / 100.0) * width as f64).round() as usize;
+    // Only 0% is empty and only 100% is full.
+    let filled = match (pct.clamp(0.0, 100.0) / 100.0 * width as f64).round() as usize {
+        0 if pct > 0.0 => 1,
+        n if n == width && pct < 100.0 => width - 1,
+        n => n,
+    };
     format!(
         "{}{}",
         st.level(pct, &"█".repeat(filled)),
@@ -353,7 +368,7 @@ pub fn status_provider(
         .map(|l| cells(&limit_label(l)))
         .max()
         .unwrap_or(0)
-        .min(24);
+        .clamp(if st.width >= TABLE { LABEL_COL } else { 0 }, 24);
     let mut lines = Vec::new();
     if !short {
         lines.push(String::new());
@@ -423,7 +438,9 @@ fn limit_label(l: &Value) -> String {
         _ => window,
     };
     match l["kind"].as_str() {
-        Some("session_5h") => "5h".into(),
+        Some("session_5h" | "tokens_5h") => "5h".into(),
+        Some("tokens_weekly") => "Weekly".into(),
+        Some("mcp_calls_monthly") => "MCP Monthly".into(),
         Some("weekly") if label == "Weekly (all models)" => "Weekly".into(),
         _ => match label.strip_suffix(&format!(" ({window})")) {
             Some(group) => format!("{group} {title}"),
@@ -470,6 +487,8 @@ fn render_limit(
     let left = f(&l["remaining_percent"]);
     let exhausted = l["exhausted"].as_bool() == Some(true);
     let idle = l["active"].as_bool() == Some(false);
+    let table = st.width >= TABLE;
+    let amount_w = if table { AMOUNT_COL } else { 0 };
     let (amount, timing) = if exhausted {
         (st.red("Exhausted"), reset_text(l, now, false))
     } else if let Some(b) = blocker {
@@ -481,7 +500,10 @@ fn render_limit(
     } else {
         let precision = usize::from(left > 0.0 && left <= 0.5);
         (
-            st.level(left, &format!("{left:.precision$}% left")),
+            st.level(
+                left,
+                &format!("{:>amount_w$}", format!("{left:.precision$}% left")),
+            ),
             if idle {
                 "window idle".into()
             } else {
@@ -491,18 +513,20 @@ fn render_limit(
     };
     let required = format!("{amount}  {}", st.dim(&timing));
 
+    // The amount and timing columns, with the bar between them.
+    let mut status = required.clone();
+    if !short && st.wide() {
+        let gauge = if blocker.is_some() && !exhausted {
+            let w = AMOUNT_COL + 2 + BAR_COL;
+            format!("{amount}{}", " ".repeat(w.saturating_sub(cells(&amount))))
+        } else {
+            format!("{amount}  {}", bar(st, left, BAR_COL))
+        };
+        status = format!("{gauge}  {}", st.dim(&timing));
+    }
+
     let mut optional = Vec::new();
     if !short {
-        if !exhausted && blocker.is_none() && st.wide() {
-            optional.push(part(1, "  ", bar(st, left, 12)));
-        }
-        if !l["used"].is_null() && !l["limit"].is_null() {
-            optional.push(part(
-                3,
-                "  ",
-                st.dim(&format!("{}/{}", f(&l["used"]), f(&l["limit"]))),
-            ));
-        }
         let reset = if exhausted {
             l
         } else {
@@ -512,6 +536,17 @@ fn render_limit(
             && let Some(secs) = reset["reset_in_seconds"].as_i64().filter(|&s| s > 0)
         {
             optional.push(part(2, "  ", st.dim(&format!("in {}", fmt_duration(secs)))));
+        }
+        if !l["used"].is_null() && !l["limit"].is_null() {
+            optional.push(part(
+                3,
+                "  ",
+                st.dim(&format!("{}/{} used", f(&l["used"]), f(&l["limit"]))),
+            ));
+        }
+        if table && let Some(first) = optional.first_mut() {
+            let pad = TIMING_COL.saturating_sub(cells(&timing));
+            first.text.insert_str(0, &" ".repeat(pad));
         }
     }
 
@@ -526,7 +561,12 @@ fn render_limit(
         });
     let room = st.width - cells(&prefix);
     if cells(&required) <= room {
-        let mut parts = vec![part(4, "", required)];
+        let status = if cells(&status) <= room {
+            status
+        } else {
+            required
+        };
+        let mut parts = vec![part(4, "", status)];
         parts.extend(optional);
         lines.push(format!("{prefix}{}", fit(parts, room)));
     } else {
@@ -969,5 +1009,74 @@ mod tests {
                 assert!(!output.contains("04:59"));
             }
         }
+    }
+
+    #[test]
+    fn bar_is_full_or_empty_only_at_the_ends() {
+        let st = Style::new(false, 100);
+        assert_eq!(bar(&st, 0.0, 4), "░░░░");
+        assert_eq!(bar(&st, 4.0, 4), "█░░░");
+        assert_eq!(bar(&st, 97.0, 4), "███░");
+        assert_eq!(bar(&st, 100.0, 4), "████");
+    }
+
+    #[test]
+    fn status_rows_share_columns_across_providers() {
+        let tz = TimeZone::get("Europe/Zagreb").unwrap();
+        let now = "2026-12-24T13:10:00+01:00"
+            .parse::<Timestamp>()
+            .unwrap()
+            .to_zoned_datetime(tz.clone());
+        let row = |kind: &str, label: &str, window: &str, left: f64| {
+            json!({
+                "kind": kind, "label": label, "window": window,
+                "remaining_percent": left, "exhausted": left == 0.0,
+                "active": left < 100.0, "reset_at": "2026-12-24T14:28:00+01:00",
+                "reset_in_seconds": 4680,
+            })
+        };
+        let mut calls = row("mcp_calls_monthly", "MCP calls (monthly)", "monthly", 97.0);
+        calls["used"] = json!(124.0);
+        calls["limit"] = json!(4000.0);
+        let mut blocked = row("gemini-5h", "Gemini (5h)", "5h", 100.0);
+        blocked["blocked_by"] = json!("gemini-weekly");
+        let providers = [
+            json!({"name": "A", "status": "ok", "limits": [
+                row("tokens_5h", "Tokens (5h)", "5h", 0.0),
+                row("tokens_weekly", "Tokens (weekly)", "weekly", 20.0),
+                calls,
+            ]}),
+            json!({"name": "B", "status": "ok", "limits": [
+                blocked,
+                row("gemini-weekly", "Gemini (weekly)", "weekly", 0.0),
+                row("3p-5h", "Claude/GPT (5h)", "5h", 100.0),
+            ]}),
+        ];
+        let render = |width| -> Vec<String> {
+            providers
+                .iter()
+                .flat_map(|p| status_provider(&Style::new(false, width), p, &now, &tz, false))
+                .filter(|line| line.starts_with("  "))
+                .collect()
+        };
+        assert_eq!(
+            render(100),
+            [
+                "  5h                 Exhausted  ░░░░░░░░░░░░  resets today 14:28   in 1h 18m",
+                "  Weekly              20% left  ██░░░░░░░░░░  resets today 14:28   in 1h 18m",
+                "  MCP Monthly         97% left  ███████████░  resets today 14:28   in 1h 18m  124/4000 used",
+                "  Gemini 5h          Blocked by weekly        until today 14:28    in 1h 18m",
+                "  Gemini Weekly      Exhausted  ░░░░░░░░░░░░  resets today 14:28   in 1h 18m",
+                "  Claude/GPT 5h      100% left  ████████████  window idle",
+            ]
+        );
+        assert_eq!(
+            render(80)[..3],
+            [
+                "  5h                 Exhausted  resets today 14:28   in 1h 18m",
+                "  Weekly              20% left  resets today 14:28   in 1h 18m",
+                "  MCP Monthly         97% left  resets today 14:28   in 1h 18m  124/4000 used",
+            ]
+        );
     }
 }

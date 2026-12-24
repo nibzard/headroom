@@ -7,23 +7,24 @@ coding plan), Claude Code, Codex, and Antigravity (`agy`).
 AI usage  · 2026-12-10 16:54 CET · Europe/Zagreb
 
 z.ai · MAX
-  MCP calls Monthly   49% left   resets 23 Dec 13:11   2063/4000
-  Tokens 5h           79% left   resets today 20:51
+  5h                  79% left  resets today 20:51   in 3h 57m
+  Weekly              62% left  resets Tue 13:09     in 4d 20h
+  MCP Monthly         49% left  resets 23 Dec 13:11  in 12d 20h  2063/4000 used
 
 Claude Code · PRO
-  5h                  76% left   resets today 17:59
-  Weekly              52% left   resets Fri 11:59
+  5h                  76% left  resets today 17:59   in 1h 05m
+  Weekly              52% left  resets Fri 11:59     in 19h 05m
 
 Codex · PLUS
-  5h                  100% left  window idle
-  Weekly              100% left  window idle
+  5h                 100% left  window idle
+  Weekly             100% left  window idle
   · 2 free rate limit reset(s) available
 
 Antigravity
-  Gemini Weekly       Exhausted  resets Sun 21:25
-  Gemini 5h           Blocked by weekly  until Sun 21:25
-  Claude/GPT Weekly   94% left   resets Thu 09:04
-  Claude/GPT 5h       100% left  window idle
+  Gemini 5h          Blocked by weekly  until Sun 21:25      in 3d 4h
+  Gemini Weekly      Exhausted  resets Sun 21:25     in 3d 4h
+  Claude/GPT 5h      100% left  window idle
+  Claude/GPT Weekly   94% left  resets Thu 09:04     in 6d 16h
 ```
 
 ## Install
@@ -75,7 +76,8 @@ Run `room --help` for the option list.
 
 Both text views use the same quota rows and display time zone. The full
 view adds provider spacing, counts, and countdowns when space permits.
-It can show quota bars at 100 columns or more. Text output for `room` and
+It can show quota bars at 100 columns or more. Each group lists its
+shortest window first, in text and in JSON. Text output for `room` and
 `room doctor` shows provider results as they arrive. JSON returns one
 response after all providers finish.
 
